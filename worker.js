@@ -34,6 +34,7 @@ const maintain = require('./cli-installer.cjs');
 const { detectAgy } = require('./resolve-agy.js');
 const { listModels } = require('./agy-models.js');
 const account = require('./agy-account.js');
+const { projectSettings } = require('./project-directories.js');
 
 function reply(message) {
   process.stdout.write(JSON.stringify(message) + '\n');
@@ -45,6 +46,13 @@ function replyError(id, code, message) {
 
 let usageRead;
 const handlers = {
+  projectSettings(params) {
+    try {
+      return projectSettings(params);
+    } catch (error) {
+      return { error: error.message };
+    }
+  },
   cliMaintenance(params) {
     return maintain(params, (method, data) => reply({ jsonrpc: '2.0', method, ...(data ? { params: data } : {}) }));
   },

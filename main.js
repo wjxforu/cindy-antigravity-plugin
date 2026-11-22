@@ -638,6 +638,14 @@
         return;
       }
       if (typeof data.reqId !== 'string' || data.reqId.length > 64) return;
+      if (data.type === 'project-settings-request') {
+        channel.postMessage({ type: 'project-settings-ack', reqId: data.reqId });
+        if (!remember(data.reqId)) return;
+        nodeCall('projectSettings', { params: data.params, timeoutMs: 15000 }).then(function (result) {
+          channel.postMessage({ type: 'project-settings-result', reqId: data.reqId, result: result });
+        });
+        return;
+      }
       if (data.type === 'detect-request') {
         channel.postMessage({ type: 'detect-ack', reqId: data.reqId });
         if (!remember(data.reqId)) return;

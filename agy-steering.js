@@ -154,4 +154,4 @@ function attachSteering(input, output, child, stop) {
   return () => input.unpipe(toAgent);
 }
 
-module.exports = { attachSteering };
+module.exports = { attachSteering, lineTransform };

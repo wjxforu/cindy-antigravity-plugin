@@ -7,7 +7,7 @@
 
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,11 +19,14 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const isWin = process.platform === 'win32';
 
 const RESULT_JSON =
-  '{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false}},' +
+  '{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false},' +
+  '"sessionCapabilities":{"additionalDirectories":{}}},' +
   '"agentInfo":{"name":"fake-agy","title":"假 AGY ✓","version":"0.2.2"},"authMethods":[]}';
 const INITIALIZE =
   '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}\n';
 const EXPECTED_RESPONSE = Buffer.from(`{"jsonrpc":"2.0","id":0,"result":${RESULT_JSON}}\n`, 'utf8');
+const FOLLOWUP_REQUEST = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}\n';
+const EXPECTED_FOLLOWUP = Buffer.from('{"jsonrpc":"2.0","id":1,"result":{"ok":"假 AGY ✓"}}\n', 'utf8');
 
 const EXPECTED_ACP_ARGS = ['--settings', '{"useG1Credits":false}', 'acp', '--disable-telemetry'];
 
@@ -157,8 +160,45 @@ if (!STATE) process.stdin.on('data', (chunk) => {
     buffered = buffered.slice(index + 1);
     if (!line.trim()) continue;
     const message = JSON.parse(line);
-    if (message.method !== 'initialize') continue;
-    const bytes = Buffer.from('{"jsonrpc":"2.0","id":' + JSON.stringify(message.id) + ',"result":' + RESULT_JSON + '}\\n', 'utf8');
+    let bytes;
+    if (message.method === 'initialize') {
+      let result = RESULT_JSON;
+      if (process.env.FAKE_AGY_NO_SESSION_DIRS === '1') {
+        const info = JSON.parse(result);
+        delete info.agentCapabilities.sessionCapabilities;
+        result = JSON.stringify(info);
+      }
+      if (process.env.FAKE_AGY_STEERING === '1') {
+        const info = JSON.parse(result);
+        info.agentInfo.name = 'Antigravity ACP Server';
+        info.agentInfo.version = '1.5.14';
+        result = JSON.stringify(info);
+      }
+      bytes = Buffer.from('{"jsonrpc":"2.0","id":' + JSON.stringify(message.id) + ',"result":' + result + '}\\n', 'utf8');
+    } else if (message.method === 'session/resume') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Unknown session' } }) + '\\n');
+      continue;
+    } else if (message.method === 'session/new' || message.method === 'session/load') {
+      const result = { cwd: message.params.cwd, additionalDirectories: message.params.additionalDirectories ?? [] };
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
+      continue;
+    } else if (process.env.FAKE_AGY_STEERING === '1' && message.method === 'session/prompt') {
+      if (String(message.id).startsWith('cindy-steer-')) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 4, result: { stopReason: 'cancelled' } }) + '\\n');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } }) + '\\n');
+      }
+      continue;
+    } else if (message.method === 'fixture/echo') {
+      bytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: message.params.text }) + String.fromCharCode(10));
+    } else if (message.method === 'fixture/callback') {
+      const callback = { jsonrpc: '2.0', id: 'from-agy', method: 'fixture/check', params: {} };
+      process.stdout.write(JSON.stringify(callback) + String.fromCharCode(10));
+      bytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }) + String.fromCharCode(10));
+    } else if (message.method === 'ping') {
+      bytes = Buffer.from('{"jsonrpc":"2.0","id":' + JSON.stringify(message.id) + ',"result":{"ok":"假 AGY ✓"}}\\n', 'utf8');
+    } else {
+      continue;
+    }
     // Split inside a multi-byte character: the bridge must relay bytes, not text.
     const cut = bytes.indexOf(Buffer.from('\\u2713', 'utf8')) + 1;
     process.stdout.write(bytes.subarray(0, cut));
@@ -334,12 +374,18 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     await worker.close();
   });
 
-  test('agy-acp relays ACP bytes unchanged and exits with agy when stdin closes', async (t) => {
+  test('agy-acp relays initialize and follow-up messages and exits with agy', async (t) => {
     const fixture = makeFixture(t);
     const bridge = startBridge(fixture.env);
     bridge.child.stdin.write(INITIALIZE);
     await waitFor(() => bridge.stdout.bytes().length >= EXPECTED_RESPONSE.length, 8_000, 'initialize response');
     assert.ok(bridge.stdout.bytes().equals(EXPECTED_RESPONSE), `stdout was ${JSON.stringify(bridge.stdout.text())}`);
+
+    bridge.child.stdin.write(FOLLOWUP_REQUEST);
+    const expectedAll = Buffer.concat([EXPECTED_RESPONSE, EXPECTED_FOLLOWUP]);
+    await waitFor(() => bridge.stdout.bytes().length >= expectedAll.length, 8_000, 'followup response');
+    assert.ok(bridge.stdout.bytes().equals(expectedAll), `stdout was ${JSON.stringify(bridge.stdout.text())}`);
+
     const pid = readPid(fixture.pidFile);
     assert.ok(pid, 'fake agy wrote its pid');
     assert.ok(isAlive(pid), 'fake agy is running before stdin closes');
@@ -347,9 +393,171 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     bridge.child.stdin.end();
     const { code } = await bridge.closed;
     assert.equal(code, 0);
-    assert.ok(bridge.stdout.bytes().equals(EXPECTED_RESPONSE), 'no extra bytes on stdout');
+    assert.ok(bridge.stdout.bytes().equals(expectedAll), 'no extra bytes on stdout');
     assert.match(bridge.stderr.text(), /fake-agy: ready/);
     await waitFor(() => !isAlive(pid), 3_000, 'fake agy to exit');
+  });
+
+  test('project settings save one trusted relative path and can disable lookup', async (t) => {
+    const fixture = makeFixture(t);
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+    let id = 0;
+    const call = async (params) => (await worker.call({
+      jsonrpc: '2.0', id: ++id, method: 'projectSettings', params,
+    })).result;
+    assert.deepEqual(await call({ action: 'list' }), { configPath: null });
+    for (const invalid of [path.join(fixture.dir, 'config.json'), '../config.json', '.']) {
+      assert.match((await call({ action: 'save', configPath: invalid, expectedConfigPath: null })).error, /inside/);
+    }
+    const configPath = '.antigravity/refine-os.local.json';
+    assert.deepEqual(await call({ action: 'save', configPath, expectedConfigPath: null }), { configPath, changed: true });
+    assert.deepEqual(await call({ action: 'list' }), { configPath });
+    assert.deepEqual(await call({ action: 'save', configPath: '', expectedConfigPath: null }), { configPath, conflict: true });
+    assert.deepEqual(await call({ action: 'save', configPath: '', expectedConfigPath: configPath }), { configPath: '', changed: true });
+    assert.deepEqual(await call({ action: 'list' }), { configPath: '' });
+  });
+
+  test('local worktree uses its main project config as session directories', { skip: isWin }, async (t) => {
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_STEERING: '1' } });
+    const container = fs.realpathSync(fixture.dir);
+    const outer = path.join(container, 'outer');
+    const main = path.join(container, 'main');
+    const worktree = path.join(outer, 'linked ');
+    const independent = path.join(outer, 'independent');
+    const git = (...args) => execFileSync('git', args, { stdio: 'ignore' });
+    for (const directory of [outer, main, independent]) git('init', '-q', directory);
+    git('-C', main, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture');
+    git('-C', main, 'worktree', 'add', '-qb', 'linked', worktree);
+    const configPath = '.antigravity/refine-os.local.json';
+    const updatedDir = path.join(main, 'updated skills');
+    const expectedDirs = [updatedDir, main];
+    const mainConfig = path.join(main, configPath);
+    fs.mkdirSync(path.dirname(mainConfig));
+    fs.mkdirSync(updatedDir);
+    fs.writeFileSync(mainConfig, JSON.stringify({ addDirs: ['updated skills', '.'] }));
+    const outerConfig = path.join(outer, configPath);
+    fs.mkdirSync(path.dirname(outerConfig));
+    fs.writeFileSync(outerConfig, JSON.stringify({ addDirs: ['.'] }));
+    const linkedConfig = path.join(worktree, configPath);
+    fs.mkdirSync(path.dirname(linkedConfig));
+    fs.writeFileSync(linkedConfig, JSON.stringify({ addDirs: ['.'] }));
+    const settings = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+    fs.mkdirSync(settings, { recursive: true });
+    fs.writeFileSync(path.join(settings, 'settings.json'), JSON.stringify({ configPath }));
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.bytes().length >= EXPECTED_RESPONSE.length, 8_000, 'initialize response');
+    const initialPid = readPid(fixture.pidFile);
+    const rpc = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    const open = (cwd, id = 2) => rpc(id, 'session/new', { cwd });
+    const replies = () => bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse);
+    const reply = (id) => replies().find((message) => message.id === id);
+
+    // The linked worktree opens with the main checkout's directories and keeps its own cwd.
+    bridge.child.stdin.write(open(worktree));
+    await waitFor(() => bridge.stdout.text().includes('"id":2'), 8_000, 'worktree session response');
+    assert.equal(replies()[0].result._meta.steering.supported, true);
+    assert.equal(replies()[0].result.agentCapabilities.mcpCapabilities.http, true);
+    assert.deepEqual(reply(2).result, { cwd: worktree, additionalDirectories: expectedDirs });
+    bridge.child.stdin.write(rpc(13, 'session/load', { cwd: worktree, sessionId: 'loaded' }));
+    await waitFor(() => bridge.stdout.text().includes('"id":13'), 8_000, 'loaded session response');
+    assert.deepEqual(reply(13).result, { cwd: worktree, additionalDirectories: expectedDirs },
+      'a loaded session carries the project directories too');
+
+    // Every session reads the configuration as it is now, and a project without one opens unchanged.
+    fs.writeFileSync(mainConfig, JSON.stringify({ addDirs: [] }));
+    bridge.child.stdin.write(open(worktree, 9));
+    await waitFor(() => bridge.stdout.text().includes('"id":9'), 8_000, 'second session response');
+    assert.deepEqual(reply(9).result, { cwd: worktree, additionalDirectories: [] });
+    bridge.child.stdin.write(open(independent, 3));
+    await waitFor(() => bridge.stdout.text().includes('"id":3'), 8_000, 'cross-project response');
+    assert.deepEqual(reply(3).result, { cwd: independent, additionalDirectories: [] });
+
+    // Steering and a prompt that carries Unicode line separators still reach agy unchanged.
+    for (const [id, method] of [[4, 'session/prompt'], [5, '_session/steering']]) {
+      bridge.child.stdin.write(JSON.stringify({
+        jsonrpc: '2.0', id, method, params: { sessionId: 'fixture-session', prompt: [{ type: 'text', text: 'test' }] },
+      }) + '\n');
+    }
+    await waitFor(() => bridge.stdout.text().includes('"id":4'), 8_000, 'steered turn completes');
+    assert.deepEqual(reply(5).result, { outcome: 'injected' });
+    assert.deepEqual(reply(4).result, { stopReason: 'end_turn' });
+    const pastedText = '文字'.repeat(750) + String.fromCodePoint(0x2028, 0x2028) + 'Link' + String.fromCodePoint(0x2029) + '末尾';
+    bridge.child.stdin.write(rpc(12, 'fixture/echo', { text: pastedText }));
+    await waitFor(() => bridge.stdout.text().includes('"id":12'), 8_000, 'pasted text response');
+    assert.equal(reply(12).result, pastedText);
+    assert.equal(readPid(fixture.pidFile), initialPid, 'one agy process serves every session');
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+
+    const { projectDirectories } = await import('../project-directories.js');
+    const nonGit = path.join(container, 'non-git');
+    const nonGitConfig = path.join(nonGit, configPath);
+    fs.mkdirSync(path.dirname(nonGitConfig), { recursive: true });
+    fs.writeFileSync(nonGitConfig, JSON.stringify({ addDirs: ['.'] }));
+    assert.deepEqual(projectDirectories(configPath, nonGit), [nonGit]);
+    assert.deepEqual(projectDirectories(configPath, outer), [outer]);
+    assert.deepEqual(projectDirectories(configPath, independent), []);
+    assert.deepEqual(projectDirectories('', outer), []);
+    const bare = path.join(outer, 'bare');
+    git('init', '--bare', '-q', bare);
+    assert.deepEqual(projectDirectories(configPath, bare), []);
+    fs.renameSync(worktree, path.join(container, 'displaced'));
+    git('init', '-q', worktree);
+    assert.deepEqual(projectDirectories(configPath, worktree), [], 'the new repository has no configuration at the old worktree path');
+  });
+
+  const localProject = (t, { config, extraEnv = {} } = {}) => {
+    const fixture = makeFixture(t, { extraEnv });
+    const project = fs.realpathSync(fixture.dir);
+    const settings = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+    fs.mkdirSync(settings, { recursive: true });
+    fs.writeFileSync(path.join(settings, 'settings.json'), JSON.stringify({ configPath: '.antigravity/refine-os.local.json' }));
+    if (config !== undefined) {
+      const file = path.join(project, '.antigravity', 'refine-os.local.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, config);
+    }
+    return { fixture, project };
+  };
+
+  const openLocalSession = async (t, { config, extraEnv } = {}) => {
+    const { fixture, project } = localProject(t, { config, extraEnv });
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'initialize response');
+    bridge.child.stdin.write(JSON.stringify({
+      jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: project },
+    }) + '\n');
+    await waitFor(() => bridge.stdout.text().includes('"id":2'), 8_000, 'session response');
+    return { bridge, messages: bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse) };
+  };
+
+  test('a broken project configuration rejects the session before agy sees it', { skip: isWin }, async (t) => {
+    const { bridge, messages } = await openLocalSession(t, { config: '{ not json' });
+    const answers = messages.filter((message) => message.id === 2);
+    assert.equal(answers.length, 1, 'agy did not answer the rejected session');
+    assert.equal(answers[0].error.code, -32602);
+    assert.match(answers[0].error.message, /JSON|Unexpected|Expected/i);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('an Antigravity that cannot take session directories is reported, not skipped', { skip: isWin }, async (t) => {
+    const { bridge, messages } = await openLocalSession(t, {
+      config: JSON.stringify({ addDirs: ['.'] }),
+      extraEnv: { FAKE_AGY_NO_SESSION_DIRS: '1' },
+    });
+    const answers = messages.filter((message) => message.id === 2);
+    assert.equal(answers.length, 1, 'agy did not answer the rejected session');
+    assert.equal(answers[0].error.code, -32602);
+    assert.match(answers[0].error.message, /additional directories/);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
   });
 
   /**
@@ -744,14 +952,23 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     const state = path.join(fixture.dir, 'agy-state');
     fixture.env.FAKE_AGY_STATE = state;
     const worker = startWorker(fixture.env);
+    // A failing assertion must still stop the worker; a hung agy behind it keeps the runner alive.
+    let closed = false;
+    const close = async () => {
+      if (closed) return;
+      closed = true;
+      await worker.close();
+    };
+    t.after(close);
     const login = worker.call({ jsonrpc: '2.0', id: 1, method: 'login' });
+    // The suite runs every test at once, so a freshly spawned worker and agy can take a while.
     await waitFor(() => fs.existsSync(state + '.log') && fs.readFileSync(state + '.log', 'utf8').includes('authenticate'),
-      5_000, 'sign-in sent to agy');
+      15_000, 'sign-in sent to agy');
     const agyPid = readPid(fixture.pidFile);
     assert.deepEqual((await worker.call({ jsonrpc: '2.0', id: 2, method: 'cancelLogin' })).result, { ok: true, cancelled: true });
     assert.deepEqual((await login).result, { ok: false, error: 'cancelled' });
     await waitFor(() => !isAlive(agyPid), 5_000, 'agy stopped');
-    await worker.close();
+    await close();
   });
 
   // 登录前就开始读取模型时，它晚于登录返回的「未登录」不能把引擎改回未登录。

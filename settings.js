@@ -113,6 +113,7 @@
   var t = STRINGS.en;
   var channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CHANNEL_NAME) : null;
   var renderMaintenance = window.createCliMaintenance(channel, requestDetect, 'recheck');
+  var renderProjects = window.createProjectSettings?.(channel, wake);
   var snapshot = null;
   var error = null;
   var pending = null;
@@ -142,6 +143,7 @@
       .then(function () {
         t = STRINGS[locale];
         document.documentElement.lang = locale;
+        if (renderProjects) renderProjects(locale);
         render();
       });
   }

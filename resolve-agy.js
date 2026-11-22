@@ -297,6 +297,7 @@ function spawnAgy(agyPath, args, options) {
     const constant = typeof arg === 'string' && (SAFE_ARG.test(arg) || CONSTANT_ARGS.has(arg));
     if (!constant) throw new Error('Refusing to pass a non-constant argument to agy');
   }
+  const shellShim = ctx.win && /\.(?:cmd|bat)$/i.test(agyPath);
   const base = {
     env: childEnv(agyPath, options),
     stdio: (options && options.stdio) || 'pipe',
@@ -304,7 +305,7 @@ function spawnAgy(agyPath, args, options) {
   };
   // A working directory chosen by this package (never by a caller outside it).
   if (options && typeof options.cwd === 'string' && options.cwd) base.cwd = options.cwd;
-  if (ctx.win && /\.(?:cmd|bat)$/i.test(agyPath)) {
+  if (shellShim) {
     if (/["%!\r\n]/.test(agyPath)) {
       const error = new Error('The agy path contains characters that cmd.exe cannot run safely');
       error.code = 'UNSAFE_PATH';

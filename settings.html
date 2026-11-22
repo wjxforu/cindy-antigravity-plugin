@@ -60,6 +60,14 @@
   .account .actions { margin: 12px 0 0; }
   .account .note { margin: 8px 0 0; }
   button.danger { color: var(--error-fg, #b42318); }
+  .project-settings h2 { margin: 0; font: inherit; font-weight: 600; }
+  .project-settings label { display: block; margin: 10px 0 4px; }
+  .project-settings .facts { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); }
+  .project-settings input {
+    box-sizing: border-box; width: 100%; min-height: 32px; padding: 4px 8px; border-radius: 6px;
+    border: 1px solid var(--border-default, GrayText); background: transparent; color: inherit; font: inherit;
+  }
+  #project-settings-status { overflow-wrap: anywhere; }
   .foot { margin: 16px 0 0; color: var(--text-tertiary, #8a8a86); font-size: 12px; }
   .harness-usage { margin-top: 18px; border-top: 1px solid var(--border-default, GrayText); padding-top: 12px; }
   .harness-usage h2 { margin: 0; font: inherit; font-weight: 600; }
@@ -154,11 +162,31 @@
 
   <p class="foot" id="foot"></p>
 
+  <section class="account project-settings" aria-labelledby="project-settings-title">
+    <h2 id="project-settings-title"></h2>
+    <dl class="facts">
+      <dt id="project-settings-applied-label"></dt>
+      <dd id="project-settings-applied" aria-live="polite"></dd>
+    </dl>
+    <p class="account-help" id="project-settings-help"></p>
+    <form id="project-settings-form">
+      <label id="project-settings-path-label" for="project-settings-path"></label>
+      <input id="project-settings-path" type="text" disabled autocomplete="off" spellcheck="false" aria-describedby="project-settings-help project-settings-draft">
+      <p class="account-help" id="project-settings-draft" hidden></p>
+      <div class="actions">
+        <button id="project-settings-save" type="submit" disabled></button>
+        <button id="project-settings-retry" type="button" hidden></button>
+      </div>
+    </form>
+    <p class="note" id="project-settings-status" role="status" aria-live="polite" hidden></p>
+  </section>
+
   <section class="harness-usage" id="harness-usage" data-channel="agy-acp" data-recheck="recheck" aria-labelledby="harness-usage-title">
     <h2 id="harness-usage-title"></h2><dl hidden></dl><small role="status"></small>
   </section>
   <script src="usage-view.js"></script>
   <script src="cli-settings.js"></script>
+  <script src="project-settings.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

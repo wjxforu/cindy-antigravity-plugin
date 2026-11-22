@@ -20,7 +20,8 @@
  */
 
 const os = require('node:os');
-const { attachSteering } = require('./agy-steering.js');
+const { attachSteering, lineTransform } = require('./agy-steering.js');
+const { isSessionOpen } = require('./agy-mcp.js');
 const { ACP_ARGS, detectAgy, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const remoteWorkspace = require('./remote-workspace.js');
 
@@ -58,6 +59,14 @@ function exitCodeFor(code, signal) {
 }
 
 function run(agyPath) {
+  const { readConfigPath, projectDirectories } = require('./project-directories.js');
+  let configPath;
+  try {
+    configPath = readConfigPath();
+  } catch (error) {
+    process.stderr.write(`[agy-acp] Ignoring invalid local project settings: ${describe(error)}\n`);
+  }
+
   let child;
   try {
     child = spawnAgy(agyPath, ACP_ARGS, { stdio: ['pipe', 'pipe', 'pipe'] });
@@ -66,6 +75,8 @@ function run(agyPath) {
     return;
   }
 
+  let initializeId;
+  let sessionCapabilities;
   let childExited = false;
   let finished = false;
   let stopCode = null;
@@ -104,6 +115,60 @@ function run(agyPath) {
     setTimeout(() => finish(stopCode), SIGNAL_GRACE_MS + 300).unref();
   };
 
+  // agy -> Cindy. Frames end at LF; Unicode line separators may appear inside JSON strings.
+  const output = lineTransform((line) => {
+    let message;
+    try { message = JSON.parse(line); } catch {}
+    if (message?.id !== undefined && message.method === undefined && message.id === initializeId) {
+      // agy 1.5.14 reports these under agentCapabilities; older shapes put them on the result.
+      const agentCapabilities = message.result?.agentCapabilities ?? {};
+      const capabilities = agentCapabilities.sessionCapabilities ?? agentCapabilities.session_capabilities
+        ?? message.result?.sessionCapabilities ?? message.result?.session_capabilities;
+      if (capabilities && typeof capabilities === 'object') sessionCapabilities = capabilities;
+    }
+    return line;
+  });
+  output.on('error', () => stop('SIGTERM'));
+  output.pipe(process.stdout, { end: false });
+
+  function reject(id, message) {
+    output.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32602, message } }) + '\n');
+  }
+
+  // Cindy -> agy. Only a frame that opens a session is rewritten, and only to carry the project's
+  // directories as `additionalDirectories`; every other frame keeps its original bytes.
+  let input = process.stdin;
+  if (configPath) {
+    input = lineTransform((line) => {
+      let request;
+      try { request = JSON.parse(line); } catch { return line; }
+      if (request?.method === 'initialize') {
+        if (initializeId === undefined) initializeId = request.id;
+        return line;
+      }
+      if (!isSessionOpen(request?.method)) return line;
+      let directories;
+      try {
+        directories = projectDirectories(configPath, request.params?.cwd);
+      } catch (error) {
+        reject(request.id, describe(error));
+        return null;
+      }
+      if (!directories.length) return line;
+      if (!sessionCapabilities || !('additionalDirectories' in sessionCapabilities)) {
+        reject(request.id, 'This Antigravity version does not accept additional directories; update the Antigravity CLI to open this project.');
+        return null;
+      }
+      const existing = Array.isArray(request.params?.additionalDirectories) ? request.params.additionalDirectories : [];
+      const additionalDirectories = [...new Set([...existing, ...directories])];
+      return JSON.stringify({ ...request, params: { ...request.params, additionalDirectories } }) + '\n';
+    });
+    input.on('error', () => stop('SIGTERM'));
+    process.stdin.pipe(input);
+  }
+
+  const detachSteering = attachSteering(input, output, child, () => stop('SIGTERM'));
+
   child.on('error', (error) => {
     if (child.pid === undefined) {
       // Never started (missing file, permission denied): there will be no exit event.
@@ -127,7 +192,6 @@ function run(agyPath) {
     });
   });
 
-  const detachSteering = attachSteering(process.stdin, process.stdout, child, () => stop('SIGTERM'));
   child.stdin.on('error', () => {
     // EPIPE after agy exited; the exit handler takes care of shutting down.
   });

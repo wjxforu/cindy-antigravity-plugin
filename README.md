@@ -161,3 +161,12 @@ node --test test/bridge.test.mjs
 - agy 在任务中自己切换模式时（例如规划结束后），Cindy 的权限菜单不会跟着变。
 - Cindy 给插件 Node 进程的环境变量是精简过的，只写在 shell 配置里的代理等变量不会传给 agy。
 - 插件图标取自 Antigravity 官网（antigravity.google/assets/image/antigravity-logo.png），标志归 Google 所有。
+## 本机项目附加目录
+
+在 Cindy 的 Antigravity 插件设置中打开「项目附加目录」，填写并保存一次配置文件的相对路径（Refine OS 使用 `.antigravity/refine-os.local.json`）。新启动的本机任务会在各自的主项目目录读取这个位置。缺少配置文件的项目照常启动。留空并保存可以关闭自动读取。
+
+配置文件格式为 `{"addDirs":["/absolute/path/to/compiled/skills"]}`。`addDirs` 里的相对路径以主项目为基准。插件打开会话时把这些目录作为 `additionalDirectories` 交给 `agy acp`，Antigravity 会像工作目录一样从中发现技能；其它 ACP 消息原样转发，不改写。关联的 Git worktree 读取主 checkout 的配置，并保留各自的工作目录。
+
+这套目录只在 Antigravity 声明了 `sessionCapabilities.additionalDirectories` 时可用（1.5.14 起）。旧版本会得到一条明确报错，而不是静默地少加载技能。
+
+统一的相对路径保存在 `~/.config/cindy-antigravity/settings.json`。从旧版逐项目设置升级后，在设置页保存一次即可启用统一路径。
