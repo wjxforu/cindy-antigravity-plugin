@@ -537,6 +537,23 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     return { bridge, messages: bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse) };
   };
 
+  test('a prompt larger than 16 MiB still reaches agy', async (t) => {
+    const fixture = makeFixture(t);
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'initialize response');
+    // A base64 image can make one ACP line this large; the relay must not cut the turn off.
+    const text = 'A'.repeat(17 * 1024 * 1024);
+    bridge.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'fixture/echo', params: { text } }) + '\n');
+    await waitFor(() => bridge.stdout.bytes().length > text.length, 30_000, 'large prompt response');
+    const reply = bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse).at(-1);
+    assert.equal(reply.id, 2);
+    assert.equal(reply.result.length, text.length);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
   test('a broken project configuration rejects the session before agy sees it', { skip: isWin }, async (t) => {
     const { bridge, messages } = await openLocalSession(t, { config: '{ not json' });
     const answers = messages.filter((message) => message.id === 2);

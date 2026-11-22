@@ -17,7 +17,9 @@ function lineTransform(handle) {
       start = end + 1;
     }
     pending = pending.slice(start);
-    if (Buffer.byteLength(pending) > 16 * 1024 * 1024) throw new Error('ACP line exceeds 16 MiB');
+    // One prompt may carry a base64 image; keep room for what Antigravity itself accepts
+    // (a 13 MB image is a 17.6 MB line) and stop only far beyond that.
+    if (Buffer.byteLength(pending) > 64 * 1024 * 1024) throw new Error('ACP line exceeds 64 MiB');
   }
   return new Transform({
     transform(chunk, _encoding, callback) {
