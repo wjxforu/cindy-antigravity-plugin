@@ -153,6 +153,8 @@ agy --settings {"useG1Credits":false} acp --disable-telemetry
 node --test test/bridge.test.mjs
 ```
 
+调试与排障方法见 [docs/debugging.md](docs/debugging.md)（三层怎么分开验、诊断版怎么做、零成本探测）。
+
 ## 已知限制
 
 - macOS / Linux 上 agy 的默认安装位置未实机验证；不在上述位置时，请把 `agy` 所在目录加进 PATH。
