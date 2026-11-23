@@ -494,6 +494,7 @@ async function run(agyPath) {
       childExited = true;
       finished = true;
       sessionStart.killAllNow();
+      mcpBudget.close();
       exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
       return;
     }
