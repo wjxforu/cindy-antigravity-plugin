@@ -22,6 +22,7 @@
 const os = require('node:os');
 const { attachSteering, lineTransform } = require('./agy-steering.js');
 const { isSessionOpen } = require('./agy-mcp.js');
+const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budget.js');
 const { ACP_ARGS, detectAgy, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const remoteWorkspace = require('./remote-workspace.js');
 
@@ -58,7 +59,7 @@ function exitCodeFor(code, signal) {
   return 1;
 }
 
-function run(agyPath) {
+async function run(agyPath) {
   const { readConfigPath, projectDirectories } = require('./project-directories.js');
   let configPath;
   try {
@@ -67,10 +68,24 @@ function run(agyPath) {
     process.stderr.write(`[agy-acp] Ignoring invalid local project settings: ${describe(error)}\n`);
   }
 
+  const disabledBudget = process.env.AGY_ACP_DISABLE_MCP_BUDGET === '1';
+  if (!disabledBudget) {
+    try {
+      readMcpBudgetSettings();
+    } catch (error) {
+      process.stderr.write(`[agy-acp] Ignoring invalid MCP budget settings: ${describe(error)}\n`);
+    }
+  }
+  const mcpBudget = createMcpBudgetProxy({
+    disabled: disabledBudget,
+  });
+  await mcpBudget.start();
+
   let child;
   try {
     child = spawnAgy(agyPath, ACP_ARGS, { stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (error) {
+    mcpBudget.close();
     exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
     return;
   }
@@ -86,6 +101,7 @@ function run(agyPath) {
     if (finished) return;
     finished = true;
     clearTimeout(forceTimer);
+    mcpBudget.close();
     detachSteering();
     const done = () => process.exit(code);
     if (process.stdout.writableLength > 0) {
@@ -111,6 +127,7 @@ function run(agyPath) {
   const stop = (signal) => {
     if (stopCode !== null) return;
     stopCode = 128 + (os.constants.signals[signal] || os.constants.signals.SIGTERM);
+    mcpBudget.close();
     terminate();
     setTimeout(() => finish(stopCode), SIGNAL_GRACE_MS + 300).unref();
   };
@@ -135,10 +152,10 @@ function run(agyPath) {
     output.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32602, message } }) + '\n');
   }
 
-  // Cindy -> agy. Only a frame that opens a session is rewritten, and only to carry the project's
-  // directories as `additionalDirectories`; every other frame keeps its original bytes.
+  // Cindy -> agy. Only a frame that opens a session is rewritten (for project directories and
+  // trimmed local Cindy MCP budgets); every other frame keeps its original bytes.
   let input = process.stdin;
-  if (configPath) {
+  if (configPath || !disabledBudget) {
     input = lineTransform((line) => {
       let request;
       try { request = JSON.parse(line); } catch { return line; }
@@ -147,21 +164,34 @@ function run(agyPath) {
         return line;
       }
       if (!isSessionOpen(request?.method)) return line;
-      let directories;
-      try {
-        directories = projectDirectories(configPath, request.params?.cwd);
-      } catch (error) {
-        reject(request.id, describe(error));
-        return null;
+      let nextParams = null;
+      if (configPath) {
+        let directories;
+        try {
+          directories = projectDirectories(configPath, request.params?.cwd);
+        } catch (error) {
+          reject(request.id, describe(error));
+          return null;
+        }
+        if (directories.length) {
+          if (!sessionCapabilities || !('additionalDirectories' in sessionCapabilities)) {
+            reject(request.id, 'This Antigravity version does not accept additional directories; update the Antigravity CLI to open this project.');
+            return null;
+          }
+          const existing = Array.isArray(request.params?.additionalDirectories) ? request.params.additionalDirectories : [];
+          nextParams = {
+            ...(request.params || {}),
+            additionalDirectories: [...new Set([...existing, ...directories])],
+          };
+        }
       }
-      if (!directories.length) return line;
-      if (!sessionCapabilities || !('additionalDirectories' in sessionCapabilities)) {
-        reject(request.id, 'This Antigravity version does not accept additional directories; update the Antigravity CLI to open this project.');
-        return null;
+      const prevServers = request.params?.mcpServers;
+      const nextServers = mcpBudget.rewriteServers(prevServers);
+      if (nextServers !== prevServers) {
+        nextParams = { ...(nextParams ?? request.params), mcpServers: nextServers };
       }
-      const existing = Array.isArray(request.params?.additionalDirectories) ? request.params.additionalDirectories : [];
-      const additionalDirectories = [...new Set([...existing, ...directories])];
-      return JSON.stringify({ ...request, params: { ...request.params, additionalDirectories } }) + '\n';
+      if (!nextParams) return line;
+      return JSON.stringify({ ...request, params: nextParams }) + '\n';
     });
     input.on('error', () => stop('SIGTERM'));
     process.stdin.pipe(input);
@@ -267,6 +297,9 @@ if (remoteWorkspace.isRemoteWorkspaceLaunch(process.argv)) {
   runRemoteWorkspace();
 } else {
   const agyPath = resolveAgy();
-  if (agyPath) run(agyPath);
-  else exitAfterStderr(NOT_FOUND_MESSAGE, NOT_FOUND_EXIT_CODE);
+  if (agyPath) {
+    run(agyPath).catch((error) => {
+      exitAfterStderr(`[agy-acp] Failed to start Antigravity bridge (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
+    });
+  } else exitAfterStderr(NOT_FOUND_MESSAGE, NOT_FOUND_EXIT_CODE);
 }

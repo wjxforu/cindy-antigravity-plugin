@@ -35,6 +35,7 @@ const { detectAgy } = require('./resolve-agy.js');
 const { listModels } = require('./agy-models.js');
 const account = require('./agy-account.js');
 const { projectSettings } = require('./project-directories.js');
+const { mcpBudgetSettings } = require('./agy-mcp-budget.js');
 
 function reply(message) {
   process.stdout.write(JSON.stringify(message) + '\n');
@@ -49,6 +50,13 @@ const handlers = {
   projectSettings(params) {
     try {
       return projectSettings(params);
+    } catch (error) {
+      return { error: error.message };
+    }
+  },
+  mcpBudgetSettings(params) {
+    try {
+      return mcpBudgetSettings(params);
     } catch (error) {
       return { error: error.message };
     }
