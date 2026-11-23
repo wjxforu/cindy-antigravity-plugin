@@ -113,6 +113,11 @@ if (JSON.stringify(args) !== expectedAcpArgs) {
   process.exit(2);
 }
 if (process.env.FAKE_AGY_PIDFILE) fs.writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+if (process.env.FAKE_AGY_HOLD_TERM === '1') {
+  process.on('SIGTERM', () => {
+    if (process.env.FAKE_AGY_TERM_FILE) fs.writeFileSync(process.env.FAKE_AGY_TERM_FILE, 'term');
+  });
+}
 process.stderr.write('fake-agy: ready\\n');
 const STATE = process.env.FAKE_AGY_STATE;
 if (STATE) {
@@ -180,19 +185,54 @@ if (!STATE) process.stdin.on('data', (chunk) => {
       }
       bytes = Buffer.from('{"jsonrpc":"2.0","id":' + JSON.stringify(message.id) + ',"result":' + result + '}\\n', 'utf8');
     } else if (message.method === 'session/resume') {
+      if (process.env.FAKE_AGY_ALLOW_RESUME === '1') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessionId: message.params.sessionId, cwd: message.params.cwd } }) + '\\n');
+        continue;
+      }
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Unknown session' } }) + '\\n');
       continue;
     } else if (message.method === 'session/new' || message.method === 'session/load') {
+      if (message.method === 'session/load' && process.env.FAKE_AGY_NULL_LOAD_RESULT === '1') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: null }) + '\\n');
+        continue;
+      }
       const result = { cwd: message.params.cwd, additionalDirectories: message.params.additionalDirectories ?? [] };
+      if (message.method === 'session/new' && process.env.FAKE_AGY_SESSION_ID) result.sessionId = process.env.FAKE_AGY_SESSION_ID;
+      if (message.method === 'session/new' && process.env.FAKE_AGY_SESSION_BY_CWD === '1') {
+        result.sessionId = 'sess-' + require('node:path').basename(message.params.cwd);
+      }
+      if (message.method === 'session/load' && process.env.FAKE_AGY_ECHO_PROMPT === '1') {
+        result.sessionId = message.params.testResultSid || message.params.sessionId;
+      }
       if (process.env.FAKE_AGY_ECHO_MCP === '1') result.mcpServers = message.params.mcpServers ?? [];
       if (process.env.FAKE_AGY_ECHO_ARGS === '1') result.args = args;
-      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
+      const outLine = JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n';
+      if (message.params.testDelayMs > 0) {
+        setTimeout(() => process.stdout.write(outLine), message.params.testDelayMs);
+      } else {
+        process.stdout.write(outLine);
+      }
+      continue;
+    } else if (process.env.FAKE_AGY_ECHO_CLOSE === '1' && message.method === 'session/close') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { closed: message.params.sessionId } }) + '\\n');
       continue;
     } else if (process.env.FAKE_AGY_STEERING === '1' && message.method === 'session/prompt') {
       if (String(message.id).startsWith('cindy-steer-')) {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 4, result: { stopReason: 'cancelled' } }) + '\\n');
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } }) + '\\n');
       }
+      continue;
+    } else if (process.env.FAKE_AGY_ECHO_PROMPT === '1' && message.method === 'session/prompt') {
+      const result = {
+        stopReason: 'end_turn',
+        sessionId: message.params.sessionId,
+        prompt: message.params.prompt,
+        markerExists: process.env.FAKE_AGY_CHECK_FILE ? fs.existsSync(process.env.FAKE_AGY_CHECK_FILE) : null,
+      };
+      if (process.env.FAKE_AGY_PROMPT_LOG) {
+        fs.appendFileSync(process.env.FAKE_AGY_PROMPT_LOG, JSON.stringify({ id: message.id, sessionId: message.params.sessionId }) + '\\n');
+      }
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
       continue;
     } else if (message.method === 'fixture/echo') {
       bytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: message.params.text }) + String.fromCharCode(10));
@@ -212,6 +252,9 @@ if (!STATE) process.stdin.on('data', (chunk) => {
   }
 });
 if (!STATE) process.stdin.on('end', () => {
+  if (process.env.FAKE_AGY_EOF_FILE) {
+    fs.writeFileSync(process.env.FAKE_AGY_EOF_FILE, buffered);
+  }
   if (process.env.FAKE_AGY_IGNORE_EOF === '1') {
     setInterval(() => {}, 1000);
     return;
@@ -2387,5 +2430,815 @@ describe('Antigravity permission skip toggle', () => {
 
     assert.ok(mainNodeCalls.some((c) => c.method === 'permissionSettings' && c.params.action === 'save'));
     assert.ok(mainNodeCalls.some((c) => c.method === 'permissionSettings' && c.params.action === 'reset'));
+  });
+});
+
+describe('SessionStart worktree bootstrap hook', { skip: isWin, timeout: 30_000 }, () => {
+  const DEFAULT_CODEX_SESSION_START = '/Users/Shared/refine-os/skills/worktree-ready-setup/scripts/codex-session-start.sh';
+
+  function writeShellScript(file, body) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `#!/bin/bash\nset -euo pipefail\n${body}\n`, { mode: 0o755 });
+  }
+
+  function rpcHelper(bridge) {
+    const replies = () => bridge.stdout.text().split('\n').filter(Boolean).map(JSON.parse);
+    const send = (message) => bridge.child.stdin.write(JSON.stringify(message) + '\n');
+    const waitReply = async (id, what) => {
+      await waitFor(() => replies().some((m) => m.id === id && m.method === undefined), 8_000, what);
+      return replies().find((m) => m.id === id && m.method === undefined);
+    };
+    return { replies, send, waitReply };
+  }
+
+  test('agy-session-start extracts KEY=VALUE across noisy output, preserves trailing vars, deduplicates in-flight cwd, and kills process groups', async (t) => {
+    const {
+      DEFAULT_SCRIPT_PATH,
+      formatSessionStartContext,
+      injectPromptContext,
+      createSessionStartRunner,
+    } = await import(`../agy-session-start.js?t=${Date.now()}`);
+    assert.equal(DEFAULT_SCRIPT_PATH, DEFAULT_CODEX_SESSION_START);
+    assert.equal(formatSessionStartContext([]), null);
+    assert.equal(formatSessionStartContext([['EMPTY', '']]), null);
+    assert.equal(injectPromptContext({ method: 'session/prompt', params: {} }, 'ctx'), null);
+
+    const fixture = makeFixture(t);
+    const workdir = fs.realpathSync(fixture.dir);
+    const countFile = path.join(workdir, 'count.txt');
+    const script = path.join(workdir, 'hook.sh');
+    writeShellScript(script, `
+count=$(cat "${countFile}" 2>/dev/null || echo 0)
+echo $((count + 1)) > "${countFile}"
+sleep 0.15
+"${process.execPath}" -e "process.stdout.write('X'.repeat(70000) + '\\nBIG_VAL=' + 'A'.repeat(5000) + '\\n')"
+printf 'SIMULATOR_UDID=OLD\\n'
+for i in $(seq 0 69); do
+  printf 'NOISE_%s=noise_%s\\n' "$i" "$i"
+done
+printf '  INDENTED=should_ignore\\n'
+printf 'added 123 packages in 2s\\n'
+printf 'EMPTY_VAR=\\n'
+printf 'SIMULATOR_UDID=UDID-123\\r\\n'
+printf 'SIMULATOR_NAME=Test Phone \\n'
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=UDID-123\\n'
+printf 'WORKTREE_SERVER_PORT=17234\\n'
+`);
+
+    const errors = [];
+    const runner = createSessionStartRunner({
+      scriptPath: script,
+      timeoutMs: 5_000,
+      env: fixture.env,
+      log: (msg) => errors.push(msg),
+    });
+    assert.equal(runner.enabled, true);
+    assert.equal(runner.start('relative/path'), null);
+    assert.equal(runner.start(path.join(workdir, 'missing')), null);
+
+    // Concurrent calls for the same worktree share a single in-flight job; re-run executes again.
+    const job1 = runner.start(workdir);
+    const job2 = runner.start(workdir);
+    assert.equal(job1, job2);
+    const res1 = await job1.promise;
+    assert.equal(res1.ok, true);
+    assert.equal(res1.env.length, 64);
+    const keys = res1.env.map(([k]) => k);
+    const envObj = Object.fromEntries(res1.env);
+    assert.equal(envObj.INDENTED, undefined);
+    assert.equal(envObj.BIG_VAL, undefined);
+    assert.equal(envObj.NOISE_0, undefined);
+    assert.equal(envObj.SIMULATOR_UDID, 'UDID-123');
+    assert.ok(keys.indexOf('SIMULATOR_UDID') > keys.indexOf('NOISE_69'));
+    assert.equal(envObj.SIMULATOR_NAME, 'Test Phone ');
+    assert.equal(envObj.SIMULATOR_DESTINATION, 'platform=iOS Simulator,id=UDID-123');
+    assert.equal(envObj.WORKTREE_SERVER_PORT, '17234');
+    assert.match(res1.contextText, /not pre-exported in the shell/);
+    assert.equal(fs.readFileSync(countFile, 'utf8').trim(), '1');
+
+    const job3 = runner.start(workdir);
+    assert.notEqual(job3, job1);
+    assert.equal((await job3.promise).ok, true);
+    assert.equal(fs.readFileSync(countFile, 'utf8').trim(), '2');
+
+    // Relative scriptPath resolves once at runner creation and executes cleanly from another cwd.
+    const relScript = path.join(workdir, 'rel-hook.sh');
+    writeShellScript(relScript, 'printf "REL_OK=yes\\n"');
+    const otherDir = path.join(workdir, 'other-repo');
+    fs.mkdirSync(otherDir, { recursive: true });
+    const relRunner = createSessionStartRunner({
+      scriptPath: path.relative(process.cwd(), relScript),
+      timeoutMs: 5_000,
+      env: fixture.env,
+    });
+    const relRes = await relRunner.start(otherDir).promise;
+    assert.equal(relRes.ok, true);
+    assert.deepEqual(relRes.env, [['REL_OK', 'yes']]);
+
+    // close() aborts silently without failure logs and escalates to SIGKILL for grandchildren after parent exits.
+    const grandPidFile = path.join(workdir, 'grandchild.pid');
+    t.after(() => {
+      const p = readPid(grandPidFile);
+      if (p) {
+        try { process.kill(p, 'SIGKILL'); } catch {}
+      }
+    });
+    const sleeper = path.join(workdir, 'sleep-ignore-term.sh');
+    writeShellScript(sleeper, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${grandPidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`);
+    const closeLogs = [];
+    const sleepRunner = createSessionStartRunner({
+      scriptPath: sleeper,
+      timeoutMs: 10_000,
+      stopGraceMs: 120,
+      env: fixture.env,
+      log: (msg) => closeLogs.push(msg),
+    });
+    const sleepJob = sleepRunner.start(workdir);
+    await waitFor(() => Boolean(readPid(grandPidFile)), 4_000, 'grandchild pid written');
+    const grandchildPid = readPid(grandPidFile);
+    assert.ok(isAlive(grandchildPid));
+    sleepRunner.close();
+    const sleepRes = await sleepJob.promise;
+    assert.deepEqual(sleepRes, { ok: false, env: [], contextText: null });
+    assert.deepEqual(closeLogs, []);
+    await waitFor(() => !isAlive(grandchildPid), 4_000, 'SIGTERM-ignoring grandchild killed by SIGKILL escalation');
+    assert.equal(sleepRunner.start(workdir), null);
+
+    // killAllNow() immediately SIGKILLs SIGTERM-ignoring grandchildren and locks out further starts.
+    const killNowPidFile = path.join(workdir, 'killnow-grand.pid');
+    t.after(() => {
+      const p = readPid(killNowPidFile);
+      if (p) {
+        try { process.kill(p, 'SIGKILL'); } catch {}
+      }
+    });
+    const killNowScript = path.join(workdir, 'killnow-ignore-term.sh');
+    writeShellScript(killNowScript, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${killNowPidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+sleep 30 &
+wait
+`);
+    const killRunner = createSessionStartRunner({
+      scriptPath: killNowScript,
+      timeoutMs: 10_000,
+      stopGraceMs: 10_000,
+      env: fixture.env,
+      log: () => {},
+    });
+    const killJob = killRunner.start(workdir);
+    await waitFor(() => Boolean(readPid(killNowPidFile)), 4_000, 'killAllNow grandchild pid written');
+    const killNowPid = readPid(killNowPidFile);
+    assert.ok(isAlive(killNowPid));
+    killRunner.killAllNow();
+    assert.equal(killRunner.start(workdir), null);
+    assert.deepEqual(await killJob.promise, { ok: false, env: [], contextText: null });
+    await waitFor(() => !isAlive(killNowPid), 2_000, 'killAllNow kills SIGTERM-ignoring grandchild without waiting for stopGraceMs');
+
+    // Timeout also escalates to SIGKILL for SIGTERM-ignoring grandchildren after parent bash exits.
+    const timeoutPidFile = path.join(workdir, 'timeout-grand.pid');
+    t.after(() => {
+      const p = readPid(timeoutPidFile);
+      if (p) {
+        try { process.kill(p, 'SIGKILL'); } catch {}
+      }
+    });
+    const timeoutSleeper = path.join(workdir, 'timeout-ignore-term.sh');
+    writeShellScript(timeoutSleeper, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${timeoutPidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`);
+    const timeoutRunner = createSessionStartRunner({
+      scriptPath: timeoutSleeper,
+      timeoutMs: 1_800,
+      stopGraceMs: 120,
+      env: fixture.env,
+      log: () => {},
+    });
+    const timeoutJob = timeoutRunner.start(workdir);
+    await waitFor(() => Boolean(readPid(timeoutPidFile)), 4_000, 'timeout grandchild pid written');
+    const timeoutGrandPid = readPid(timeoutPidFile);
+    assert.ok(isAlive(timeoutGrandPid));
+    assert.equal((await timeoutJob.promise).ok, false);
+    await waitFor(() => !isAlive(timeoutGrandPid), 4_000, 'timeout grandchild killed by SIGKILL escalation');
+
+    // Missing script fails open with null; failing script fails open with error log.
+    const missingRunner = createSessionStartRunner({ scriptPath: path.join(workdir, 'absent.sh'), env: fixture.env });
+    assert.equal(missingRunner.start(workdir), null);
+    const failScript = path.join(workdir, 'fail.sh');
+    writeShellScript(failScript, 'echo "boom detail" >&2\nexit 1');
+    const failRunner = createSessionStartRunner({ scriptPath: failScript, env: fixture.env, log: (msg) => errors.push(msg) });
+    const failRes = await failRunner.start(workdir).promise;
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.contextText, null);
+    assert.match(errors.at(-1), /exit code 1: boom detail/);
+  });
+
+  test('session/new runs non-blocking without blocking other sessions, awaits before first prompt, injects env once, and handles load/resume', async (t) => {
+    const fixture = makeFixture(t, {
+      extraEnv: {
+        FAKE_AGY_ECHO_PROMPT: '1',
+        FAKE_AGY_ALLOW_RESUME: '1',
+        FAKE_AGY_SESSION_BY_CWD: '1',
+      },
+    });
+    const rootDir = fs.realpathSync(fixture.dir);
+    const dirA = path.join(rootDir, 'wt-a');
+    const dirB = path.join(rootDir, 'wt-b');
+    fs.mkdirSync(dirA);
+    fs.mkdirSync(dirB);
+    const startedFile = path.join(rootDir, 'started.flag');
+    const releaseFile = path.join(rootDir, 'release.flag');
+    const markerFile = path.join(rootDir, 'bootstrapped.flag');
+    const countFile = path.join(rootDir, 'boot.count');
+    const script = path.join(rootDir, 'session-start.sh');
+    writeShellScript(script, `
+if [ "$PWD" != "${dirA}" ]; then
+  exit 0
+fi
+count=$(cat "${countFile}" 2>/dev/null || echo 0)
+echo $((count + 1)) > "${countFile}"
+touch "${startedFile}"
+while [ ! -f "${releaseFile}" ]; do
+  sleep 0.02
+done
+touch "${markerFile}"
+printf 'pnpm noise line\\n'
+printf 'SIMULATOR_UDID=SIM-001\\n'
+printf 'SIMULATOR_NAME=MyProj wt-demo\\n'
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=SIM-001\\n'
+printf 'WORKTREE_SERVER_PORT=17321\\n'
+`);
+    fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+    fixture.env.FAKE_AGY_CHECK_FILE = markerFile;
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    const { replies, send, waitReply } = rpcHelper(bridge);
+
+    send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await waitReply(0, 'initialize');
+
+    // session/new for A answers immediately without waiting on gated bootstrap.
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: dirA, mcpServers: [] } });
+    const openA = await waitReply(1, 'session/new A');
+    assert.equal(openA.result.sessionId, 'sess-wt-a');
+    await waitFor(() => fs.existsSync(startedFile), 4_000, 'bootstrap A started');
+    assert.equal(fs.existsSync(markerFile), false, 'session/new must return before bootstrap finishes');
+
+    // Send prompt for A (now waiting on gate), then open & prompt B: B must complete without head-of-line blocking.
+    send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'sess-wt-a', prompt: [{ type: 'text', text: 'run build' }] } });
+    send({ jsonrpc: '2.0', id: 10, method: 'session/new', params: { cwd: dirB, mcpServers: [] } });
+    const openB = await waitReply(10, 'session/new B while A waits');
+    assert.equal(openB.result.sessionId, 'sess-wt-b');
+    send({ jsonrpc: '2.0', id: 11, method: 'session/prompt', params: { sessionId: 'sess-wt-b', prompt: [{ type: 'text', text: 'fast session' }] } });
+    const pB = await waitReply(11, 'prompt B completes while A awaits bootstrap');
+    assert.deepEqual(pB.result.prompt, [{ type: 'text', text: 'fast session' }]);
+    assert.equal(replies().some((m) => m.id === 2), false, 'prompt A is still waiting behind gate');
+    assert.equal(fs.existsSync(markerFile), false);
+
+    // Release gate: prompt A finishes with injected env.
+    fs.writeFileSync(releaseFile, 'go');
+    const p1 = await waitReply(2, 'first prompt A');
+    assert.equal(p1.result.markerExists, true);
+    assert.equal(p1.result.prompt.length, 2);
+    assert.equal(p1.result.prompt[0].type, 'text');
+    assert.match(p1.result.prompt[0].text, /\[SessionStart: worktree-bootstrap\]/);
+    assert.match(p1.result.prompt[0].text, /SIMULATOR_UDID=SIM-001/);
+    assert.match(p1.result.prompt[0].text, /SIMULATOR_NAME=MyProj wt-demo/);
+    assert.match(p1.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=SIM-001/);
+    assert.match(p1.result.prompt[0].text, /WORKTREE_SERVER_PORT=17321/);
+    assert.match(p1.result.prompt[0].text, /not pre-exported in the shell/);
+    assert.deepEqual(p1.result.prompt[1], { type: 'text', text: 'run build' });
+
+    // Second prompt in session A receives original prompt unchanged.
+    send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'sess-wt-a', prompt: [{ type: 'text', text: 'second' }] } });
+    const p2 = await waitReply(3, 'second prompt');
+    assert.deepEqual(p2.result.prompt, [{ type: 'text', text: 'second' }]);
+    assert.equal(fs.readFileSync(countFile, 'utf8').trim(), '1');
+
+    // session/load triggers bootstrap and injects once on its first prompt.
+    send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: 'sess-load', cwd: dirA, mcpServers: [] } });
+    await waitReply(4, 'session/load');
+    send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 'sess-load', prompt: [{ type: 'text', text: 'after load' }] } });
+    const pLoad = await waitReply(5, 'load prompt');
+    assert.equal(pLoad.result.prompt.length, 2);
+    assert.match(pLoad.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=SIM-001/);
+
+    // session/resume triggers bootstrap and injects once on its first prompt.
+    send({ jsonrpc: '2.0', id: 6, method: 'session/resume', params: { sessionId: 'sess-resume', cwd: dirA, mcpServers: [] } });
+    await waitReply(6, 'session/resume');
+    send({ jsonrpc: '2.0', id: 7, method: 'session/prompt', params: { sessionId: 'sess-resume', prompt: [{ type: 'text', text: 'after resume' }] } });
+    const pResume = await waitReply(7, 'resume prompt');
+    assert.equal(pResume.result.prompt.length, 2);
+    assert.match(pResume.result.prompt[0].text, /WORKTREE_SERVER_PORT=17321/);
+
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('session/cancel rejects queued steering, unblocks awaited prompt immediately, and keeps bootstrap for next prompt', async (t) => {
+    const fixture = makeFixture(t, {
+      extraEnv: {
+        FAKE_AGY_ECHO_PROMPT: '1',
+        FAKE_AGY_SESSION_ID: 'sess-cancel',
+      },
+    });
+    const workdir = fs.realpathSync(fixture.dir);
+    const startedFile = path.join(workdir, 'started.flag');
+    const releaseFile = path.join(workdir, 'release.flag');
+    const markerFile = path.join(workdir, 'done.flag');
+    const script = path.join(workdir, 'slow-start.sh');
+    writeShellScript(script, `
+touch "${startedFile}"
+while [ ! -f "${releaseFile}" ]; do
+  sleep 0.02
+done
+touch "${markerFile}"
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=CANCEL-OK\\n'
+`);
+    fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+    fixture.env.FAKE_AGY_CHECK_FILE = markerFile;
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    const { send, waitReply } = rpcHelper(bridge);
+
+    send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await waitReply(0, 'initialize');
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+    await waitReply(1, 'session/new');
+    await waitFor(() => fs.existsSync(startedFile), 4_000, 'bootstrap started');
+
+    send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'sess-cancel', prompt: [{ type: 'text', text: 'first cancelled' }] } });
+    send({ jsonrpc: '2.0', id: 4, method: '_session/steering', params: { sessionId: 'sess-cancel', prompt: [{ type: 'text', text: 'steer before start' }] } });
+    send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'sess-cancel' } });
+
+    const cancelled = await waitReply(3, 'cancelled prompt reply');
+    assert.deepEqual(cancelled.result, { stopReason: 'cancelled' });
+    const steerReply = await waitReply(4, 'rejected steering reply');
+    assert.deepEqual(steerReply.result, { outcome: 'promptRequired', reason: 'noRunningTurn' });
+    assert.equal(fs.existsSync(markerFile), false, 'cancel must unblock before gate releases');
+
+    // Follow-up prompt waits for the still-running bootstrap and receives injected env.
+    send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 'sess-cancel', prompt: [{ type: 'text', text: 'next turn' }] } });
+    fs.writeFileSync(releaseFile, 'go');
+    const nextReply = await waitReply(5, 'next prompt after cancel');
+    assert.equal(nextReply.result.markerExists, true);
+    assert.equal(nextReply.result.prompt.length, 2);
+    assert.match(nextReply.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=CANCEL-OK/);
+    assert.deepEqual(nextReply.result.prompt[1], { type: 'text', text: 'next turn' });
+
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('fails open on script error/timeout, handles close/null-load/eof-flush/generation-guards, and skips rejected or remote sessions', async (t) => {
+    // 1. Failing script fails open.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1', FAKE_AGY_SESSION_ID: 's-fail' } });
+      const workdir = fs.realpathSync(fixture.dir);
+      const script = path.join(workdir, 'fail.sh');
+      writeShellScript(script, 'echo "pnpm missing" >&2\nexit 1');
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-fail', prompt: [{ type: 'text', text: 'hi' }] } });
+      const res = await waitReply(2, 'prompt');
+      assert.deepEqual(res.result.prompt, [{ type: 'text', text: 'hi' }]);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      assert.match(bridge.stderr.text(), /worktree bootstrap failed.*pnpm missing/);
+    }
+
+    // 2. Timeout kills bootstrap subprocess and fails open.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1', FAKE_AGY_SESSION_ID: 's-timeout' } });
+      const workdir = fs.realpathSync(fixture.dir);
+      const pidFile = path.join(workdir, 'hang.pid');
+      const script = path.join(workdir, 'hang.sh');
+      writeShellScript(script, `sleep 30 &\necho $! > "${pidFile}"\nwait`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      fixture.env.AGY_ACP_SESSION_START_TIMEOUT_MS = '800';
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      await waitFor(() => Boolean(readPid(pidFile)), 4_000, 'hang pid written');
+      const pid = readPid(pidFile);
+      assert.ok(pid && isAlive(pid));
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-timeout', prompt: [{ type: 'text', text: 'hi' }] } });
+      const res = await waitReply(2, 'prompt after timeout');
+      assert.deepEqual(res.result.prompt, [{ type: 'text', text: 'hi' }]);
+      await waitFor(() => !isAlive(pid), 4_000, 'timed out bootstrap process killed');
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      assert.match(bridge.stderr.text(), /worktree bootstrap failed.*timed out/);
+    }
+
+    // 3. Rejected session/new never runs bootstrap.
+    {
+      const fixture = makeFixture(t);
+      const project = fs.realpathSync(fixture.dir);
+      const settings = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+      fs.mkdirSync(settings, { recursive: true });
+      fs.writeFileSync(path.join(settings, 'settings.json'), JSON.stringify({ configPath: '.antigravity/refine-os.local.json' }));
+      const configFile = path.join(project, '.antigravity', 'refine-os.local.json');
+      fs.mkdirSync(path.dirname(configFile), { recursive: true });
+      fs.writeFileSync(configFile, '{ broken');
+      const marker = path.join(project, 'should-not-exist');
+      const script = path.join(project, 'mark.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: project } });
+      const res = await waitReply(2, 'rejected session');
+      assert.equal(res.error.code, -32602);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 4. Remote-workspace mode never runs bootstrap even when cwd is a real local directory.
+    {
+      const launchFile = path.join(os.tmpdir(), `agy-acp-remote-ss-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
+      t.after(() => fs.rmSync(launchFile, { force: true }));
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_VERSION: '1.5.13', FAKE_AGY_LAUNCHFILE: launchFile } });
+      const existingDir = fs.realpathSync(fixture.dir);
+      const marker = path.join(existingDir, 'remote-should-not-exist');
+      const script = path.join(existingDir, 'remote-mark.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env, ['--cindy-remote-workspace']);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'remote init');
+      send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/new',
+        params: { cwd: existingDir, mcpServers: [{ type: 'http', name: 'cindy_exec', url: 'http://127.0.0.1:4711/mcp/cindy_exec', headers: [] }] },
+      });
+      await waitReply(1, 'remote session/new');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 5. Closing bridge stdin kills in-flight SIGTERM-ignoring bootstrap grandchild before bridge exit.
+    {
+      const fixture = makeFixture(t);
+      const workdir = fs.realpathSync(fixture.dir);
+      const pidFile = path.join(workdir, 'close.pid');
+      t.after(() => {
+        const p = readPid(pidFile);
+        if (p) {
+          try { process.kill(p, 'SIGKILL'); } catch {}
+        }
+      });
+      const script = path.join(workdir, 'long-run.sh');
+      writeShellScript(script, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${pidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      await waitFor(() => Boolean(readPid(pidFile)), 4_000, 'bootstrap pid written');
+      const pid = readPid(pidFile);
+      assert.ok(isAlive(pid));
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      await waitFor(() => !isAlive(pid), 4_000, 'SIGTERM-ignoring bootstrap grandchild killed before bridge exit');
+    }
+  });
+
+  test('handles session/close, null-load, split UTF-8/eof flush, generation guards, and oversize frame check', async (t) => {
+    // 6. session/close while prompt awaits bootstrap replies to all queued IDs and never forwards prompt.
+    {
+      const promptLog = path.join(os.tmpdir(), `agy-acp-close-prompts-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
+      t.after(() => fs.rmSync(promptLog, { force: true }));
+      const fixture = makeFixture(t, {
+        extraEnv: {
+          FAKE_AGY_ECHO_PROMPT: '1',
+          FAKE_AGY_ECHO_CLOSE: '1',
+          FAKE_AGY_SESSION_ID: 's-close',
+          FAKE_AGY_PROMPT_LOG: promptLog,
+        },
+      });
+      const workdir = fs.realpathSync(fixture.dir);
+      const startedFile = path.join(workdir, 'started.flag');
+      const releaseFile = path.join(workdir, 'release.flag');
+      const markerFile = path.join(workdir, 'done.flag');
+      const script = path.join(workdir, 'gated-close.sh');
+      writeShellScript(script, `
+touch "${startedFile}"
+while [ ! -f "${releaseFile}" ]; do
+  sleep 0.02
+done
+touch "${markerFile}"
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=CLOSE-UNUSED\\n'
+`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      await waitFor(() => fs.existsSync(startedFile), 4_000, 'bootstrap started');
+
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-close', prompt: [{ type: 'text', text: 'never send' }] } });
+      send({ jsonrpc: '2.0', id: 4, method: 'session/set_mode', params: { sessionId: 's-close', modeId: 'auto' } });
+      send({ jsonrpc: '2.0', id: 5, method: '_session/steering', params: { sessionId: 's-close', prompt: [{ type: 'text', text: 'steer' }] } });
+      send({ jsonrpc: '2.0', id: 3, method: 'session/close', params: { sessionId: 's-close' } });
+      const cancelled = await waitReply(2, 'cancelled prompt on close');
+      const modeErr = await waitReply(4, 'queued request error on close');
+      const steerErr = await waitReply(5, 'queued steering rejected on close');
+      const closedReply = await waitReply(3, 'session/close forwarded immediately');
+      assert.deepEqual(cancelled.result, { stopReason: 'cancelled' });
+      assert.equal(modeErr.error.code, -32000);
+      assert.match(modeErr.error.message, /Session closed/);
+      assert.deepEqual(steerErr.result, { outcome: 'promptRequired', reason: 'noRunningTurn' });
+      assert.deepEqual(closedReply.result, { closed: 's-close' });
+      assert.equal(fs.existsSync(markerFile), false);
+
+      fs.writeFileSync(releaseFile, 'go');
+      await waitFor(() => fs.existsSync(markerFile), 4_000, 'bootstrap released');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(fs.existsSync(promptLog), false, 'agy must never receive prompt after session/close');
+
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 7. session/load returning result: null works both sequentially and pipelined, injecting once.
+    {
+      const fixture = makeFixture(t, {
+        extraEnv: {
+          FAKE_AGY_ECHO_PROMPT: '1',
+          FAKE_AGY_NULL_LOAD_RESULT: '1',
+        },
+      });
+      const workdir = fs.realpathSync(fixture.dir);
+      const script = path.join(workdir, 'null-load.sh');
+      writeShellScript(script, 'printf "NULL_LOAD_OK=1\\n"');
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      // 7a. Non-pipelined: wait for null result before sending prompt.
+      send({ jsonrpc: '2.0', id: 1, method: 'session/load', params: { sessionId: 's-null-seq', cwd: workdir, mcpServers: [] } });
+      const seqLoad = await waitReply(1, 'sequential null load reply');
+      assert.equal(seqLoad.result, null);
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-null-seq', prompt: [{ type: 'text', text: 'first seq' }] } });
+      send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 's-null-seq', prompt: [{ type: 'text', text: 'second seq' }] } });
+      const pSeq1 = await waitReply(2, 'first seq prompt after null load');
+      const pSeq2 = await waitReply(3, 'second seq prompt after null load');
+      assert.equal(pSeq1.result.prompt.length, 2);
+      assert.match(pSeq1.result.prompt[0].text, /NULL_LOAD_OK=1/);
+      assert.deepEqual(pSeq2.result.prompt, [{ type: 'text', text: 'second seq' }]);
+
+      // 7b. Pipelined: prompts sent before load reply arrives.
+      send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: 's-null-pipe', cwd: workdir, mcpServers: [] } });
+      send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 's-null-pipe', prompt: [{ type: 'text', text: 'first pipe' }] } });
+      send({ jsonrpc: '2.0', id: 6, method: 'session/prompt', params: { sessionId: 's-null-pipe', prompt: [{ type: 'text', text: 'second pipe' }] } });
+      const pipeLoad = await waitReply(4, 'pipelined null load reply');
+      assert.equal(pipeLoad.result, null);
+      const pPipe1 = await waitReply(5, 'first pipe prompt after null load');
+      const pPipe2 = await waitReply(6, 'second pipe prompt after null load');
+      assert.equal(pPipe1.result.prompt.length, 2);
+      assert.match(pPipe1.result.prompt[0].text, /NULL_LOAD_OK=1/);
+      assert.deepEqual(pPipe2.result.prompt, [{ type: 'text', text: 'second pipe' }]);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 8. stdin incremental framing handles split multi-byte UTF-8 chunks and flushes trailing EOF bytes.
+    {
+      const eofFile = path.join(os.tmpdir(), `agy-acp-eof-raw-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
+      t.after(() => fs.rmSync(eofFile, { force: true }));
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_EOF_FILE: eofFile } });
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      const splitLine = Buffer.from(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'fixture/echo', params: { text: '中文✓' } }) + '\n',
+        'utf8',
+      );
+      const cut = splitLine.indexOf(Buffer.from('✓', 'utf8')) + 1;
+      bridge.child.stdin.write(splitLine.subarray(0, cut));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      bridge.child.stdin.write(splitLine.subarray(cut));
+      const echoReply = await waitReply(1, 'split UTF-8 echo reply');
+      assert.equal(echoReply.result, '中文✓');
+
+      bridge.child.stdin.write('{"trailingWithoutNewline":true}');
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      assert.equal(fs.readFileSync(eofFile, 'utf8'), '{"trailingWithoutNewline":true}');
+    }
+
+    // 9. Generation monotonicity: resume error cleanup, no-script re-open invalidation, out-of-order open, and resultSid redirect.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1' } });
+      const rootDir = fs.realpathSync(fixture.dir);
+      const dirOld = path.join(rootDir, 'dir-old');
+      const dirNew = path.join(rootDir, 'dir-new');
+      const missingDir = path.join(rootDir, 'dir-missing');
+      fs.mkdirSync(dirOld);
+      fs.mkdirSync(dirNew);
+      const script = path.join(rootDir, 'multi-dir.sh');
+      writeShellScript(script, `
+if [ "$PWD" = "${dirOld}" ]; then
+  printf 'WHICH_OPEN=old\\n'
+elif [ "$PWD" = "${dirNew}" ]; then
+  printf 'WHICH_OPEN=new\\n'
+fi
+`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      // 9a. session/resume error cleans up sessionJobs so following prompt is not injected.
+      send({ jsonrpc: '2.0', id: 1, method: 'session/resume', params: { sessionId: 's-err', cwd: dirOld, mcpServers: [] } });
+      const errRes = await waitReply(1, 'resume error');
+      assert.equal(errRes.error.code, -32602);
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-err', prompt: [{ type: 'text', text: 'after err' }] } });
+      assert.deepEqual((await waitReply(2, 'prompt after resume err')).result.prompt, [{ type: 'text', text: 'after err' }]);
+
+      // 9b. Overlapping loads where older response arrives late must not overwrite newer or resurrect consumed open.
+      send({ jsonrpc: '2.0', id: 3, method: 'session/load', params: { sessionId: 's-race', cwd: dirOld, mcpServers: [], testDelayMs: 250 } });
+      send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: 's-race', cwd: dirNew, mcpServers: [], testDelayMs: 0 } });
+      await waitReply(4, 'newer load replies first');
+      send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 's-race', prompt: [{ type: 'text', text: 'use new' }] } });
+      const newerPrompt = await waitReply(5, 'prompt uses newer open');
+      assert.equal(newerPrompt.result.prompt.length, 2);
+      assert.match(newerPrompt.result.prompt[0].text, /WHICH_OPEN=new/);
+      await waitReply(3, 'stale delayed open finally arrives');
+      send({ jsonrpc: '2.0', id: 6, method: 'session/prompt', params: { sessionId: 's-race', prompt: [{ type: 'text', text: 'after stale' }] } });
+      assert.deepEqual((await waitReply(6, 'stale open did not resurrect')).result.prompt, [{ type: 'text', text: 'after stale' }]);
+
+      // 9c. session/load returning a changed sessionId moves binding and clears the original sessionId.
+      send({ jsonrpc: '2.0', id: 7, method: 'session/load', params: { sessionId: 's-orig', cwd: dirOld, mcpServers: [], testResultSid: 's-redir' } });
+      const redirRes = await waitReply(7, 'redirected load');
+      assert.equal(redirRes.result.sessionId, 's-redir');
+      send({ jsonrpc: '2.0', id: 8, method: 'session/prompt', params: { sessionId: 's-orig', prompt: [{ type: 'text', text: 'orig cleared' }] } });
+      assert.deepEqual((await waitReply(8, 'orig sid cleared')).result.prompt, [{ type: 'text', text: 'orig cleared' }]);
+      send({ jsonrpc: '2.0', id: 9, method: 'session/prompt', params: { sessionId: 's-redir', prompt: [{ type: 'text', text: 'redir injected' }] } });
+      const redirPrompt = await waitReply(9, 'redir sid injected');
+      assert.equal(redirPrompt.result.prompt.length, 2);
+      assert.match(redirPrompt.result.prompt[0].text, /WHICH_OPEN=old/);
+
+      // 9d. Re-opening session when sessionStart.start returns null invalidates the stale prior binding.
+      send({ jsonrpc: '2.0', id: 10, method: 'session/load', params: { sessionId: 's-clear', cwd: dirOld, mcpServers: [] } });
+      await waitReply(10, 'load with bootstrap');
+      send({ jsonrpc: '2.0', id: 11, method: 'session/load', params: { sessionId: 's-clear', cwd: missingDir, mcpServers: [] } });
+      await waitReply(11, 'load without bootstrap');
+      send({ jsonrpc: '2.0', id: 12, method: 'session/prompt', params: { sessionId: 's-clear', prompt: [{ type: 'text', text: 'cleared' }] } });
+      assert.deepEqual((await waitReply(12, 'stale open cleared on null start')).result.prompt, [{ type: 'text', text: 'cleared' }]);
+
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 10. Single complete line exceeding 64 MiB stops bridge cleanly before handleLine / JSON.parse.
+    {
+      const fixture = makeFixture(t);
+      const workdir = fs.realpathSync(fixture.dir);
+      const marker = path.join(workdir, 'oversize-should-not-exist');
+      const script = path.join(workdir, 'oversize-mark.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      bridge.child.stdin.on('error', () => {});
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      const template = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/new',
+        params: { cwd: workdir, mcpServers: [], pad: '' },
+      });
+      const padLen = 64 * 1024 * 1024 - Buffer.byteLength(template);
+      const oversizeLine = template.slice(0, -3) + 'A'.repeat(padLen) + template.slice(-3) + '\n';
+      assert.equal(Buffer.byteLength(oversizeLine), 64 * 1024 * 1024 + 1);
+      bridge.child.stdin.write(oversizeLine);
+      const fallbackEnd = setTimeout(() => bridge.child.stdin.end(), 1_500);
+      fallbackEnd.unref();
+      const res = await bridge.closed;
+      clearTimeout(fallbackEnd);
+      assert.notEqual(res.code, 0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false, 'oversize complete line must be rejected before handleLine');
+    }
+
+    // 11. Frames arriving during stop() window never spawn bootstrap processes.
+    {
+      const termFile = path.join(os.tmpdir(), `agy-acp-stop-term-${process.pid}-${Math.random().toString(36).slice(2)}.flag`);
+      t.after(() => fs.rmSync(termFile, { force: true }));
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_HOLD_TERM: '1', FAKE_AGY_TERM_FILE: termFile } });
+      const workdir = fs.realpathSync(fixture.dir);
+      const marker = path.join(workdir, 'stop-window-should-not-exist');
+      const script = path.join(workdir, 'stop-window.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      bridge.child.stdin.on('error', () => {});
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      bridge.child.kill('SIGTERM');
+      await waitFor(() => fs.existsSync(termFile), 4_000, 'agy received SIGTERM during stop window');
+      send({ jsonrpc: '2.0', id: 9, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      const res = await bridge.closed;
+      assert.notEqual(res.code, 0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false, 'session/new during stop() window must not spawn bootstrap');
+    }
+  });
+
+  test('integrates with real codex-session-start.sh in a git worktree', {
+    skip: !fs.existsSync(DEFAULT_CODEX_SESSION_START) ? 'codex-session-start.sh not present on host' : false,
+  }, async (t) => {
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1', FAKE_AGY_SESSION_ID: 'sess-real' } });
+    const repo = path.join(fs.realpathSync(fixture.dir), 'demo-ios');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q', repo], { stdio: 'ignore' });
+    const bootstrap = path.join(repo, 'tools', 'worktree-bootstrap.sh');
+    writeShellScript(bootstrap, `
+mkdir -p .worktree
+cat >.worktree/simulator.env <<'EOF'
+export SIMULATOR_UDID=REAL-UDID-99
+export SIMULATOR_NAME='demo-ios main'
+export SIMULATOR_DESTINATION='platform=iOS Simulator,id=REAL-UDID-99'
+EOF
+cat >.worktree/server.env <<'EOF'
+export PORT=17456
+EOF
+`);
+    delete fixture.env.AGY_ACP_SESSION_START_SCRIPT;
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    const { send, waitReply } = rpcHelper(bridge);
+    send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await waitReply(0, 'initialize');
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: repo, mcpServers: [] } });
+    await waitReply(1, 'session/new');
+    send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'sess-real', prompt: [{ type: 'text', text: 'check sim' }] } });
+    const res = await waitReply(2, 'prompt');
+    assert.equal(res.result.prompt.length, 2);
+    assert.match(res.result.prompt[0].text, /SIMULATOR_UDID=REAL-UDID-99/);
+    assert.match(res.result.prompt[0].text, /SIMULATOR_NAME=demo-ios main/);
+    assert.match(res.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=REAL-UDID-99/);
+    assert.match(res.result.prompt[0].text, /WORKTREE_SERVER_PORT=17456/);
+    assert.deepEqual(res.result.prompt[1], { type: 'text', text: 'check sim' });
+
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
   });
 });
