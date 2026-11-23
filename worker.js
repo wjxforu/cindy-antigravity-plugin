@@ -36,6 +36,7 @@ const { listModels } = require('./agy-models.js');
 const account = require('./agy-account.js');
 const { projectSettings } = require('./project-directories.js');
 const { mcpBudgetSettings } = require('./agy-mcp-budget.js');
+const { permissionSettings } = require('./agy-permissions.js');
 
 function reply(message) {
   process.stdout.write(JSON.stringify(message) + '\n');
@@ -57,6 +58,13 @@ const handlers = {
   mcpBudgetSettings(params) {
     try {
       return mcpBudgetSettings(params);
+    } catch (error) {
+      return { error: error.message };
+    }
+  },
+  permissionSettings(params) {
+    try {
+      return permissionSettings(params);
     } catch (error) {
       return { error: error.message };
     }

@@ -23,7 +23,8 @@ const os = require('node:os');
 const { attachSteering, lineTransform } = require('./agy-steering.js');
 const { isSessionOpen } = require('./agy-mcp.js');
 const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budget.js');
-const { ACP_ARGS, detectAgy, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
+const { ACP_ARGS, SKIP_PERMISSIONS_ARG, detectAgy, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
+const { readSkipPermissions } = require('./agy-permissions.js');
 const remoteWorkspace = require('./remote-workspace.js');
 
 /** agy normally exits right after stdin closes; force it if it lingers. */
@@ -81,9 +82,17 @@ async function run(agyPath) {
   });
   await mcpBudget.start();
 
+  let skipPermissions = false;
+  try {
+    skipPermissions = readSkipPermissions();
+  } catch (error) {
+    process.stderr.write(`[agy-acp] Ignoring invalid permission settings: ${describe(error)}\n`);
+  }
+
   let child;
   try {
-    child = spawnAgy(agyPath, ACP_ARGS, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const acpArgs = skipPermissions ? [...ACP_ARGS, SKIP_PERMISSIONS_ARG] : ACP_ARGS;
+    child = spawnAgy(agyPath, acpArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (error) {
     mcpBudget.close();
     exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);

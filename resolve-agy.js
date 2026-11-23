@@ -41,6 +41,7 @@ function cmdArg(arg) {
 }
 /** How Cindy starts agy's ACP server. */
 const ACP_ARGS = Object.freeze(['--settings', SESSION_SETTINGS, 'acp', '--disable-telemetry']);
+const SKIP_PERMISSIONS_ARG = '--dangerously-skip-permissions';
 const WINDOWS_EXTENSIONS = ['.exe', '.cmd', '.bat'];
 const MAX_NVM_VERSIONS = 16;
 
@@ -445,6 +446,7 @@ async function detectAgy(options) {
 
 module.exports = {
   ACP_ARGS,
+  SKIP_PERMISSIONS_ARG,
   INSTALL_PAGE,
   MESSAGES,
   SESSION_SETTINGS,

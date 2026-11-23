@@ -654,6 +654,14 @@
         });
         return;
       }
+      if (data.type === 'permission-settings-request') {
+        channel.postMessage({ type: 'permission-settings-ack', reqId: data.reqId });
+        if (!remember(data.reqId)) return;
+        nodeCall('permissionSettings', { params: data.params, timeoutMs: 15000 }).then(function (result) {
+          channel.postMessage({ type: 'permission-settings-result', reqId: data.reqId, result: result });
+        });
+        return;
+      }
       if (data.type === 'detect-request') {
         channel.postMessage({ type: 'detect-ack', reqId: data.reqId });
         if (!remember(data.reqId)) return;
