@@ -25,7 +25,7 @@ const { StringDecoder } = require('node:string_decoder');
 const { attachSteering, lineTransform } = require('./agy-steering.js');
 const { isSessionOpen } = require('./agy-mcp.js');
 const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budget.js');
-const { ACP_ARGS, SKIP_PERMISSIONS_ARG, detectAgy, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
+const { ACP_ARGS, SKIP_PERMISSIONS_ARG, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const { readSkipPermissions } = require('./agy-permissions.js');
 const { createSessionStartRunner, injectPromptContext } = require('./agy-session-start.js');
 const remoteWorkspace = require('./remote-workspace.js');
@@ -158,14 +158,26 @@ async function run(agyPath) {
     clearTimeout(forceTimer);
     sessionStart.killAllNow();
     mcpBudget.close();
-    detachSteering();
+    detachSteering?.();
     const done = () => process.exit(code);
-    if (process.stdout.writableLength > 0) {
-      process.stdout.once('drain', done);
-      setTimeout(done, FLUSH_TIMEOUT_MS);
-    } else {
-      done();
-    }
+    const flushStdout = () => {
+      if (process.stdout.writableLength > 0) process.stdout.write('', done);
+      else done();
+    };
+    const flushOutput = () => {
+      if (output.readableEnded) {
+        flushStdout();
+        return;
+      }
+      output.once('end', flushStdout);
+      if (!output.writableEnded) output.end();
+    };
+    setTimeout(done, FLUSH_TIMEOUT_MS);
+    // When agy exits by itself, Cindy gets everything it wrote first: part of it can still be
+    // inside the steering relay or output line transform. After a stop nobody is waiting for it any more.
+    if (stopCode !== null || !stdoutRelay) flushStdout();
+    else if (stdoutRelay.readableEnded) flushOutput();
+    else stdoutRelay.once('end', flushOutput);
   };
 
   const terminate = () => {
@@ -486,7 +498,7 @@ async function run(agyPath) {
     process.stdin.on('error', () => stop('SIGTERM'));
   }
 
-  const detachSteering = attachSteering(input, output, child, () => stop('SIGTERM'));
+  const { detach: detachSteering, relay: stdoutRelay } = attachSteering(input, output, child, () => stop('SIGTERM'));
 
   child.on('error', (error) => {
     if (child.pid === undefined) {
@@ -551,6 +563,17 @@ async function run(agyPath) {
 const NOT_FOUND_MESSAGE =
   '[agy-acp] The Antigravity CLI (agy) was not found on this computer. Install it from https://antigravity.google, then start the task again.';
 
+function missingAgyMessage() {
+  const cfg = readCustomAgyConfig();
+  if (cfg.kind === 'configured') {
+    return `[agy-acp] The configured Antigravity CLI path (${cfg.path}) was not found or is not executable. Update or clear the custom path in Antigravity plugin settings.`;
+  }
+  if (cfg.kind === 'invalid') {
+    return '[agy-acp] The Antigravity custom path configuration could not be read. Update or clear the custom path in Antigravity plugin settings.';
+  }
+  return NOT_FOUND_MESSAGE;
+}
+
 /**
  * The project is on another computer: only an agy that is known to honour the restricted agent
  * may run the task. Any doubt ends here, before agy sees a single message.
@@ -558,7 +581,7 @@ const NOT_FOUND_MESSAGE =
 async function runRemoteWorkspace() {
   const found = await detectAgy();
   if (!found.path) {
-    exitAfterStderr(NOT_FOUND_MESSAGE, NOT_FOUND_EXIT_CODE);
+    exitAfterStderr(missingAgyMessage(), NOT_FOUND_EXIT_CODE);
     return;
   }
   if (!found.available) {
@@ -593,5 +616,5 @@ if (remoteWorkspace.isRemoteWorkspaceLaunch(process.argv)) {
     run(agyPath).catch((error) => {
       exitAfterStderr(`[agy-acp] Failed to start Antigravity bridge (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
     });
-  } else exitAfterStderr(NOT_FOUND_MESSAGE, NOT_FOUND_EXIT_CODE);
+  } else exitAfterStderr(missingAgyMessage(), NOT_FOUND_EXIT_CODE);
 }

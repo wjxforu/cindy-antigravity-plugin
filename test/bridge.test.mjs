@@ -33,6 +33,13 @@ const EXPECTED_ACP_ARGS = ['--settings', '{"useG1Credits":false}', 'acp', '--dis
 const FAKE_AGY_SOURCE = `'use strict';
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+if (process.env.FAKE_AGY_IGNORE_TERM === '1') process.on('SIGTERM', () => {});
+// A pinned FAKE_AGY_VERSION (custom-path test) makes usage report that version; otherwise the generic block below answers.
+if (process.env.FAKE_AGY_VERSION && args.includes('/usage')) {
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', num_turns: 0,
+    command: { name: 'usage', data: { groups: [{ name: process.env.FAKE_AGY_VERSION, buckets: [{ window: '5h', remaining_fraction: 0.75 }] }] } } }));
+  process.exit(0);
+}
 if (args.at(-1) === '/usage') {
   if (process.env.FAKE_AGY_LAUNCHFILE) {
     fs.writeFileSync(process.env.FAKE_AGY_LAUNCHFILE, process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? '');
@@ -112,12 +119,15 @@ if (JSON.stringify(args) !== expectedAcpArgs) {
   process.stderr.write('fake-agy: unexpected arguments ' + JSON.stringify(args) + '\\n');
   process.exit(2);
 }
+if (process.env.FAKE_AGY_ARGSFILE) fs.writeFileSync(process.env.FAKE_AGY_ARGSFILE, JSON.stringify(args));
 if (process.env.FAKE_AGY_PIDFILE) fs.writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
 if (process.env.FAKE_AGY_HOLD_TERM === '1') {
   process.on('SIGTERM', () => {
     if (process.env.FAKE_AGY_TERM_FILE) fs.writeFileSync(process.env.FAKE_AGY_TERM_FILE, 'term');
   });
 }
+// An agy that dies before answering ACP (e.g. a broken update).
+if (process.env.FAKE_AGY_CRASH === '1') process.exit(3);
 process.stderr.write('fake-agy: ready\\n');
 const STATE = process.env.FAKE_AGY_STATE;
 if (STATE) {
@@ -138,6 +148,7 @@ if (STATE) {
       const { id, method, params } = JSON.parse(line);
       fs.appendFileSync(STATE + '.log', method + (method === 'authenticate' ? ':' + params.methodId : '') + '\\n');
       if (method === 'initialize') {
+        if (process.env.FAKE_AGY_LOGIN === 'hang-init') continue;
         send({ id, result: { protocolVersion: 1, authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
           agentCapabilities: { auth: { logout: {} }, sessionCapabilities: { list: {}, resume: {}, close: {} } } } });
       } else if (method === 'authenticate') {
@@ -152,6 +163,10 @@ if (STATE) {
       } else if (method === 'session/list' || method === 'session/resume') {
         if (!signedIn()) authRequired(id);
         else send({ id, result: method === 'session/list' ? { sessions: [] } : { _meta: TIER } });
+      } else if (method === 'session/new') {
+        if (!signedIn()) authRequired(id);
+        else send({ id, result: { sessionId: 'fake-session', configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: 'fake-model',
+          options: [{ value: 'fake-model', name: 'Fake ' + (process.env.FAKE_AGY_VERSION || '0.2.2') }] }] } });
       } else {
         send({ id, result: {} });
       }
@@ -378,7 +393,7 @@ function startBridge(env, args = []) {
   return { child, stdout: collect(child.stdout), stderr: collect(child.stderr), closed: waitClose(child) };
 }
 
-describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
+describe('agy-acp plugin', { concurrency: 8, timeout: 20_000 }, () => {
   test('detect finds agy on PATH and reports its version', async (t) => {
     const fixture = makeFixture(t);
     const worker = startWorker(fixture.env);
@@ -983,7 +998,8 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     page.onmessage = (event) => received.push(event.data);
     page.postMessage({ type: 'detect-request', reqId: 'r1' });
     await waitFor(() => puts.some((body) => body.harnesses[0].modes), 3_000, 'models and modes published');
-    assert.deepEqual(puts.at(-1), { harnesses: [{ id: 'agy', available: true, reportsUsage: true, version: '1.5.12',
+    // Cindy may show agy's one login, but is never offered a way to add another (methods: []).
+    assert.deepEqual(puts.at(-1), { harnesses: [{ id: 'agy', available: true, reportsUsage: true, accounts: { methods: [] }, version: '1.5.12',
       models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' }],
       modes: ['default', 'acceptEdits', 'auto', 'plan'], defaultMode: 'default' }] });
     assert.equal(calls('listModels').length, 2);
@@ -1035,6 +1051,113 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     assert.deepEqual((await login).result, { ok: false, error: 'cancelled' });
     await waitFor(() => !isAlive(agyPid), 5_000, 'agy stopped');
     await close();
+  });
+
+  // 2026-11-23:agy 把 Google 登录放在系统凭据存储的固定位置，一台电脑只有一个登录。Cindy 的引擎账号
+  // 只读这个登录的状态与订阅档位；读取复用模型探测会话，不能每次查询都在 agy 历史里留一个新会话。
+  test('accountStatus reports agy’s one login with its tier as the plan, without opening agy sessions', async (t) => {
+    const fixture = makeFixture(t);
+    const state = path.join(fixture.dir, 'agy-state');
+    fixture.env.FAKE_AGY_STATE = state;
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+    let id = 0;
+    const call = async (method, params) => (await worker.call({ jsonrpc: '2.0', id: ++id, method, params })).result;
+    const accountStatus = (params = { harnessId: 'agy' }) => call('accountStatus', params);
+    const sent = (method) => fs.readFileSync(state + '.log', 'utf8').trim().split('\n').filter((line) => line === method).length;
+
+    assert.deepEqual(await accountStatus(), { state: 'signed-out' });
+    assert.equal((await call('login', {})).ok, true);
+    // Signed in before any model listing: there is no session to read the tier from, so no plan.
+    assert.deepEqual(await accountStatus(), { state: 'signed-in' });
+    assert.equal((await call('listModels', {})).sessionId, 'fake-session');
+    const opened = sent('session/new');
+    const resumed = sent('session/resume');
+    assert.deepEqual(await accountStatus(), { state: 'signed-in', plan: 'Google AI Pro' });
+    assert.equal(sent('session/new'), opened, 'accountStatus opened no session');
+    assert.equal(sent('session/resume'), resumed + 1, 'accountStatus resumed the model-list session');
+
+    // Cindy can never add an Antigravity account: an account directory or another engine has no status.
+    assert.equal(await accountStatus({ harnessId: 'agy', accountDir: path.join(fixture.dir, 'account-1') }), null);
+    assert.equal(await accountStatus({ harnessId: 'other' }), null);
+
+    assert.deepEqual(await call('logout', {}), { ok: true });
+    assert.deepEqual(await accountStatus(), { state: 'signed-out' });
+  });
+
+  // Why: 0.4.x kept the model-list session only in main.js's /kv, and start-up skips the listing when a
+  // list was saved; without the hand-over Cindy shows the upgraded login without its plan until models
+  // are listed again.
+  test('after an upgrade, start-up hands the saved model-list session to the worker so accountStatus reports the plan', async (t) => {
+    const fixture = makeFixture(t);
+    const state = path.join(fixture.dir, 'agy-state');
+    fs.writeFileSync(state, 'signed-in');
+    fixture.env.FAKE_AGY_STATE = state;
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+    let id = 0;
+    const call = async (method, params) => (await worker.call({ jsonrpc: '2.0', id: ++id, method, params })).result;
+    const sent = (method) => (fs.existsSync(state + '.log')
+      ? fs.readFileSync(state + '.log', 'utf8').trim().split('\n').filter((line) => line === method).length
+      : 0);
+    // Before main.js starts, the worker has no session of its own to read the tier from.
+    assert.deepEqual(await call('accountStatus', { harnessId: 'agy' }), { state: 'signed-in' });
+
+    const answered = [];
+    class Channel { constructor() { this.onmessage = null; } postMessage() {} }
+    const context = vm.createContext({
+      BroadcastChannel: Channel,
+      setTimeout,
+      clearTimeout,
+      cindy: {
+        request: async () => ({ ok: true, context: { locale: 'en', uiLocale: 'en' } }),
+        node: {
+          request: async (request) => {
+            const result = await call(request.method, JSON.parse(JSON.stringify(request.params || {})));
+            answered.push(request.method);
+            return { ok: true, result };
+          },
+        },
+        onHostMessage: () => () => {},
+      },
+      fetch: async (url, init) => {
+        if (url === '/kv' && !init) {
+          return { ok: true, json: async () => ({ models: [{ id: 'fake-model', name: 'Fake' }], modelsListedAt: Date.now(),
+            modelSessionId: 'saved-session' }) };
+        }
+        return { ok: true, status: 204 };
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context, { filename: 'main.js' });
+    await waitFor(() => answered.includes('adoptModelSession'), 8_000, 'saved session handed to the worker');
+    assert.ok(!answered.includes('listModels'), 'start-up with a saved list does not list models');
+
+    const opened = sent('session/new');
+    const resumed = sent('session/resume');
+    assert.deepEqual(await call('accountStatus', { harnessId: 'agy' }), { state: 'signed-in', plan: 'Google AI Pro' });
+    assert.equal(sent('session/new'), opened, 'no agy session was opened');
+    assert.equal(sent('session/resume'), resumed + 1);
+    // A session the worker already remembers is kept.
+    assert.deepEqual(await call('adoptModelSession', { sessionId: 'older-session' }), { ok: true, adopted: false });
+  });
+
+  test('accountStatus answers null instead of guessing when agy is missing or the check fails', async (t) => {
+    if (systemHasAgy()) {
+      t.skip('a real agy is installed in a fixed system directory on this machine');
+      return;
+    }
+    const request = { jsonrpc: '2.0', id: 1, method: 'accountStatus', params: { harnessId: 'agy' } };
+    const missing = startWorker(makeFixture(t, { withAgy: false }).env);
+    t.after(() => missing.close());
+    assert.equal((await missing.call(request)).result, null);
+
+    const crashing = makeFixture(t, { extraEnv: { FAKE_AGY_CRASH: '1' } });
+    crashing.env.FAKE_AGY_STATE = path.join(crashing.dir, 'agy-state');
+    const worker = startWorker(crashing.env);
+    t.after(() => worker.close());
+    assert.equal((await worker.call(request)).result, null);
+    // The settings page still sees the failure itself.
+    assert.equal((await worker.call({ jsonrpc: '2.0', id: 2, method: 'account', params: {} })).result.error, 'status-failed');
   });
 
   // 登录前就开始读取模型时，它晚于登录返回的「未登录」不能把引擎改回未登录。
@@ -1106,7 +1229,8 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     finishFirstListing();
     await waitFor(() => puts.length && puts.at(-1).models, 3_000, 'models read again after the sign-in');
     assert.ok(puts.every((entry) => entry.available), 'the late listing never marks the engine signed out');
-    assert.deepEqual(puts.at(-1), { id: 'agy', available: true, reportsUsage: true, version: '1.5.12', models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }] });
+    assert.deepEqual(puts.at(-1), { id: 'agy', available: true, reportsUsage: true, accounts: { methods: [] }, version: '1.5.12',
+      models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon' }] });
 
     page.postMessage({ type: 'account-request', reqId: 'a2', op: 'logout' });
     await waitFor(() => result('a2'), 3_000, 'sign-out result');
@@ -1290,6 +1414,1105 @@ describe('agy-acp plugin', { concurrency: true, timeout: 20_000 }, () => {
     assert.equal(bridge.stdout.bytes().length, 0);
     assert.match(bridge.stderr.text(), /^\[agy-acp\] [^\n]*https:\/\/antigravity\.google[^\n]*\n$/);
   });
+
+  test('custom agy path is shared by detect, account, login, listModels, usage, and agy-acp, and blocks unsafe fallbacks', async (t) => {
+    const stateFile = path.join(os.tmpdir(), `agy-custom-state-${process.pid}-${Date.now()}`);
+    t.after(() => {
+      fs.rmSync(stateFile, { force: true });
+      fs.rmSync(stateFile + '.log', { force: true });
+    });
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_STATE: stateFile } });
+    const customDir = path.join(fixture.dir, 'custom');
+    fs.mkdirSync(customDir);
+    const customScript = path.join(customDir, 'custom-agy.js');
+    fs.writeFileSync(customScript, FAKE_AGY_SOURCE, 'utf8');
+    const callsFile = path.join(fixture.dir, 'custom.calls');
+    const argsFile = path.join(fixture.dir, 'custom.args');
+    let customBin;
+    let brokenBin;
+    if (isWin) {
+      customBin = path.join(customDir, 'my-agy.cmd');
+      fs.writeFileSync(customBin, `@set FAKE_AGY_VERSION=9.9.9\r\n@echo %*>>"${callsFile}"\r\n@"${process.execPath}" "${customScript}" %*\r\n`);
+      brokenBin = path.join(customDir, 'broken-agy.cmd');
+      fs.writeFileSync(brokenBin, `@set FAKE_AGY_BROKEN=1\r\n@"${process.execPath}" "${customScript}" %*\r\n`);
+    } else {
+      customBin = path.join(customDir, 'my-agy');
+      fs.writeFileSync(customBin, `#!/bin/sh\necho "$@" >> "${callsFile}"\nFAKE_AGY_VERSION=9.9.9 exec "${process.execPath}" "${customScript}" "$@"\n`);
+      fs.chmodSync(customBin, 0o755);
+      brokenBin = path.join(customDir, 'broken-agy');
+      fs.writeFileSync(brokenBin, `#!/bin/sh\nFAKE_AGY_BROKEN=1 exec "${process.execPath}" "${customScript}" "$@"\n`);
+      fs.chmodSync(brokenBin, 0o755);
+    }
+
+    const env = { ...fixture.env, FAKE_AGY_ARGSFILE: argsFile };
+    const worker = startWorker(env);
+    t.after(() => worker.close());
+
+    // Malformed, relative, missing, and non-runnable paths are rejected without saving config.json.
+    const badMissingParam = await worker.call({ jsonrpc: '2.0', id: 1, method: 'setCustomPath', params: {} });
+    assert.deepEqual(badMissingParam.result, { ok: false, error: 'not-absolute' });
+    const badType = await worker.call({ jsonrpc: '2.0', id: 2, method: 'setCustomPath', params: { path: 42 } });
+    assert.deepEqual(badType.result, { ok: false, error: 'not-absolute' });
+    const badRel = await worker.call({ jsonrpc: '2.0', id: 3, method: 'setCustomPath', params: { path: 'agy', locale: 'en' } });
+    assert.deepEqual(badRel.result, { ok: false, error: 'not-absolute' });
+    const badMissing = await worker.call({ jsonrpc: '2.0', id: 4, method: 'setCustomPath', params: { path: path.join(customDir, 'nope'), locale: 'en' } });
+    assert.deepEqual(badMissing.result, { ok: false, error: 'not-found' });
+    const badProbe = await worker.call({ jsonrpc: '2.0', id: 5, method: 'setCustomPath', params: { path: brokenBin, locale: 'en' } });
+    assert.equal(badProbe.result.ok, false);
+    assert.equal(badProbe.result.error, 'not-runnable');
+    const afterFailedSave = await worker.call({ jsonrpc: '2.0', id: 6, method: 'detect', params: { locale: 'en' } });
+    assert.equal(afterFailedSave.result.customPath, undefined);
+    assert.equal(afterFailedSave.result.version, '0.2.2');
+
+    // Saving a quoted custom path succeeds and routes detect, account, login, listModels, usage, and agy-acp to it.
+    const saved = await worker.call({ jsonrpc: '2.0', id: 7, method: 'setCustomPath', params: { path: `"${customBin}"`, locale: 'en' } });
+    assert.equal(saved.result.ok, true);
+    assert.ok(samePath(saved.result.customPath, customBin));
+    assert.equal(saved.result.detection.available, true);
+    assert.equal(saved.result.detection.version, '9.9.9');
+    assert.equal(saved.result.detection.customPathConfigured, true);
+    assert.ok(samePath(saved.result.detection.path, customBin));
+    assert.ok(samePath(saved.result.detection.customPath, customBin));
+
+    // Malformed setCustomPath must NOT clear the saved config.
+    const badTypeAfterSave = await worker.call({ jsonrpc: '2.0', id: 8, method: 'setCustomPath', params: {} });
+    assert.deepEqual(badTypeAfterSave.result, { ok: false, error: 'not-absolute' });
+
+    const acctBefore = await worker.call({ jsonrpc: '2.0', id: 9, method: 'account', params: {} });
+    assert.equal(acctBefore.result.supported, true);
+    assert.equal(acctBefore.result.signedIn, false);
+    const loginRes = await worker.call({ jsonrpc: '2.0', id: 10, method: 'login', params: {} });
+    assert.equal(loginRes.result.ok, true);
+    const modelsRes = await worker.call({ jsonrpc: '2.0', id: 11, method: 'listModels', params: {} });
+    assert.equal(modelsRes.result.supported, true);
+    assert.equal(modelsRes.result.models[0]?.name, 'Fake 9.9.9');
+    const usageRes = await worker.call({ jsonrpc: '2.0', id: 12, method: 'usage', params: {} });
+    assert.equal(usageRes.result.windows[0].label, '9.9.9 · 5h');
+
+    // agy-acp launches the custom binary with constant ACP_ARGS.
+    const bridgeEnv = { ...env };
+    delete bridgeEnv.FAKE_AGY_STATE;
+    const callsBeforeAcp = fs.readFileSync(callsFile, 'utf8').trim().split(/\r?\n/).length;
+    const bridge = startBridge(bridgeEnv);
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.bytes().length >= EXPECTED_RESPONSE.length, 8_000, 'custom agy initialize');
+    bridge.child.stdin.end();
+    const { code } = await bridge.closed;
+    assert.equal(code, 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(argsFile, 'utf8')), EXPECTED_ACP_ARGS);
+    const customCalls = fs.readFileSync(callsFile, 'utf8').trim().split(/\r?\n/);
+    // The probes and account calls above already reached six calls: only a call logged after callsBeforeAcp is the launch.
+    assert.ok(customCalls.length > callsBeforeAcp, 'agy-acp itself started the configured binary');
+    assert.match(customCalls.at(-1), /acp --disable-telemetry$/);
+
+    // If the configured custom binary is removed, never fall back to PATH and refuse standard install.
+    fs.rmSync(customBin);
+    const missingDetect = await worker.call({ jsonrpc: '2.0', id: 13, method: 'detect', params: { locale: 'en' } });
+    assert.equal(missingDetect.result.available, false);
+    assert.equal(missingDetect.result.reason, 'custom-path-unavailable');
+    assert.equal(missingDetect.result.customPathConfigured, true);
+    assert.equal(missingDetect.result.path, undefined);
+    assert.ok(samePath(missingDetect.result.customPath, customBin));
+    assert.doesNotMatch(missingDetect.result.message, /antigravity\.google/i);
+    const blockedInstall = await worker.call({ jsonrpc: '2.0', id: 14, method: 'cliMaintenance', params: { action: 'install' } });
+    assert.deepEqual(blockedInstall.result, { error: 'custom-path' });
+    const brokenBridge = startBridge(bridgeEnv);
+    const brokenClosed = await brokenBridge.closed;
+    assert.equal(brokenClosed.code, 127);
+    assert.match(brokenBridge.stderr.text(), /configured Antigravity CLI path/);
+
+    // A corrupt config.json also refuses PATH fallback and blocks standard install.
+    const { configFilePath } = await import(pathToFileURL(path.join(root, 'resolve-agy.js')).href);
+    const cfgFile = configFilePath({ env });
+    fs.writeFileSync(cfgFile, '{"customPath":', 'utf8');
+    const corruptDetect = await worker.call({ jsonrpc: '2.0', id: 15, method: 'detect', params: { locale: 'en' } });
+    assert.equal(corruptDetect.result.available, false);
+    assert.equal(corruptDetect.result.reason, 'custom-path-unavailable');
+    assert.equal(corruptDetect.result.customPathConfigured, true);
+    assert.equal(corruptDetect.result.path, undefined);
+    const blockedCorruptInstall = await worker.call({ jsonrpc: '2.0', id: 16, method: 'cliMaintenance', params: { action: 'install' } });
+    assert.deepEqual(blockedCorruptInstall.result, { error: 'custom-path' });
+
+    // Clearing the custom path restores PATH auto-discovery.
+    const cleared = await worker.call({ jsonrpc: '2.0', id: 17, method: 'setCustomPath', params: { path: '', locale: 'en' } });
+    assert.equal(cleared.result.ok, true);
+    assert.equal(cleared.result.customPath, null);
+    assert.equal(cleared.result.detection.available, true);
+    assert.equal(cleared.result.detection.version, '0.2.2');
+    assert.equal(cleared.result.detection.customPath, undefined);
+    assert.ok(samePath(cleared.result.detection.path, fixture.agyPath));
+    await worker.close();
+  });
+
+  test('validateCustomPath and configFilePath enforce Windows drive/UNC, cmd safety, LOCALAPPDATA, and POSIX permissions', async (t) => {
+    const { configFilePath, validateCustomPath } = await import(pathToFileURL(path.join(root, 'resolve-agy.js')).href);
+    assert.deepEqual(validateCustomPath('\\bin\\agy.cmd', { platform: 'win32', env: {} }), { ok: false, error: 'not-absolute' });
+    assert.deepEqual(validateCustomPath('C:bin\\agy.cmd', { platform: 'win32', env: {} }), { ok: false, error: 'not-absolute' });
+    assert.deepEqual(validateCustomPath('C:\\bad%path\\agy.cmd', { platform: 'win32', env: {} }), { ok: false, error: 'unsafe-path' });
+    assert.deepEqual(validateCustomPath('relative/agy', { platform: 'darwin', env: { HOME: '/tmp' } }), { ok: false, error: 'not-absolute' });
+    assert.equal(
+      configFilePath({ platform: 'win32', env: { APPDATA: 'C:\\Users\\a\\AppData\\Roaming', LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' } }),
+      'C:\\Users\\a\\AppData\\Local\\cindy-agy-acp\\config.json',
+    );
+    if (!isWin) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-perm-'));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const plain = path.join(dir, 'agy');
+      fs.writeFileSync(plain, '#!/bin/sh\n', { mode: 0o644 });
+      assert.deepEqual(validateCustomPath(plain, { platform: process.platform, env: {} }), { ok: false, error: 'not-executable' });
+    }
+  });
+
+  test('main.js discards stale detect/listModels from the old binary, refreshes usage, and never leaks paths', async () => {
+    class Channel {
+      static all = [];
+      constructor(name) { this.name = name; this.onmessage = null; Channel.all.push(this); }
+      postMessage(data) {
+        const copy = JSON.parse(JSON.stringify(data));
+        for (const other of Channel.all) {
+          if (other !== this && other.name === this.name && other.onmessage) setTimeout(() => other.onmessage({ data: copy }), 0);
+        }
+      }
+    }
+    const puts = [];
+    const nodeCalls = [];
+    let resolveListA;
+    let resolveDetectA;
+    let listCount = 0;
+    let detectCount = 0;
+    const context = vm.createContext({
+      BroadcastChannel: Channel, setTimeout, clearTimeout,
+      cindy: {
+        request: async () => ({ ok: true, context: { locale: 'en', uiLocale: 'en' } }),
+        node: {
+          request: async (request) => {
+            nodeCalls.push(JSON.parse(JSON.stringify(request)));
+            if (request.method === 'detect') {
+              detectCount += 1;
+              if (detectCount === 1) {
+                return { ok: true, result: { available: true, path: '/bin/agy-a', version: '1.0.0' } };
+              }
+              return new Promise((resolve) => { resolveDetectA = resolve; });
+            }
+            if (request.method === 'listModels') {
+              listCount += 1;
+              if (listCount === 1) return new Promise((resolve) => { resolveListA = resolve; });
+              return { ok: true, result: { supported: true, models: [{ id: 'model-b', name: 'Model B' }], sessionId: 'sess-b' } };
+            }
+            if (request.method === 'setCustomPath') {
+              if (request.params.path === '/missing/agy') {
+                return { ok: true, result: { ok: true, customPath: '/missing/agy', detection: {
+                  available: false, reason: 'custom-path-unavailable', customPath: '/missing/agy', customPathConfigured: true,
+                  message: 'The configured Antigravity CLI path is unavailable. Open the Antigravity plugin settings to update it or switch back to auto-detect.',
+                  messages: { en: 'The configured Antigravity CLI path is unavailable. Open the Antigravity plugin settings to update it or switch back to auto-detect.' },
+                } } };
+              }
+              return { ok: true, result: { ok: true, customPath: '/opt/agy-b', detection: {
+                available: true, path: '/opt/agy-b', customPath: '/opt/agy-b', customPathConfigured: true, version: '2.0.0',
+              } } };
+            }
+            if (request.method === 'usage') {
+              return { ok: true, result: { updatedAt: 1, windows: [{ label: 'B · 5h', remainingPercent: 80 }] } };
+            }
+            return { ok: false };
+          },
+        },
+        onHostMessage: () => () => {},
+      },
+      fetch: async (url, init) => {
+        if (url === '/kv' && !init) return { ok: true, json: async () => ({}) };
+        if (url === '/harnesses') puts.push(JSON.parse(init.body).harnesses[0]);
+        return { ok: true, status: 204 };
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context, { filename: 'main.js' });
+    await waitFor(() => listCount === 1, 3_000, 'initial listModels for A in flight');
+
+    const page = new Channel('agy-acp');
+    const received = [];
+    page.onmessage = (event) => received.push(event.data);
+
+    // Start a slow detect on A, then switch to B before either detect or listModels(A) settles.
+    page.postMessage({ type: 'detect-request', reqId: 'd-stale' });
+    await waitFor(() => typeof resolveDetectA === 'function', 3_000, 'slow detect A in flight');
+    page.postMessage({ type: 'custom-path-request', reqId: 'p1', path: '/opt/agy-b' });
+    await waitFor(() => received.some((m) => m.type === 'custom-path-result' && m.reqId === 'p1'), 3_000, 'custom-path-result B');
+    await waitFor(() => listCount === 2, 3_000, 'fresh listModels for B');
+
+    // Now release the stale detect(A) and listModels(A); neither may overwrite B.
+    resolveDetectA({ ok: true, result: { available: true, path: '/bin/agy-a', version: '1.0.0' } });
+    resolveListA({ ok: true, result: { supported: true, models: [{ id: 'model-a', name: 'Model A' }], sessionId: 'sess-a' } });
+    await waitFor(() => puts.some((entry) => entry.version === '2.0.0' && entry.models?.[0]?.id === 'model-b'), 3_000, 'published B models');
+    await waitFor(() => received.some((m) => m.type === 'harness-usage' && m.usage?.windows?.[0]?.label === 'B · 5h'), 3_000, 'refreshed usage for B');
+
+    const latest = puts.at(-1);
+    assert.equal(latest.version, '2.0.0');
+    assert.deepEqual(latest.models, [{ id: 'model-b', name: 'Model B' }]);
+    assert.equal(latest.path, undefined);
+    assert.equal(latest.customPath, undefined);
+    assert.ok(!puts.some((entry) => entry.version === '2.0.0' && entry.models?.[0]?.id === 'model-a'), 'never pairs B version with A models');
+
+    // Unavailable custom path publishes a path-free settings message, never an antigravity.google install prompt.
+    page.postMessage({ type: 'custom-path-request', reqId: 'p2', path: '/missing/agy' });
+    await waitFor(() => received.some((m) => m.type === 'custom-path-result' && m.reqId === 'p2'), 3_000, 'unavailable custom path');
+    const unavailablePut = puts.at(-1);
+    assert.equal(unavailablePut.available, false);
+    assert.match(unavailablePut.message, /plugin settings/i);
+    assert.doesNotMatch(unavailablePut.message, /\/missing\/agy|antigravity\.google/i);
+  });
+
+  test('settings.js + cli-settings.js disable unchanged save, re-translate notes, hide install for unavailable custom path, and reset', async () => {
+    class Channel {
+      static all = [];
+      constructor(name) { this.name = name; this.onmessage = null; this.listeners = []; Channel.all.push(this); }
+      addEventListener(type, listener) { if (type === 'message') this.listeners.push(listener); }
+      postMessage(data) {
+        const copy = JSON.parse(JSON.stringify(data));
+        for (const other of Channel.all) {
+          if (other === this || other.name !== this.name) continue;
+          setTimeout(() => {
+            other.onmessage?.({ data: copy });
+            for (const listener of other.listeners) listener({ data: copy });
+          }, 0);
+        }
+      }
+    }
+    const elements = new Map();
+    const element = (id) => {
+      if (!elements.has(id)) {
+        const listeners = {};
+        elements.set(id, { id, value: '', placeholder: '', textContent: '', hidden: false, disabled: false, attributes: {}, dataset: {}, listeners,
+          setAttribute(name, value) { this.attributes[name] = value; },
+          addEventListener(type, listener) { listeners[type] = listener; },
+          focus() {},
+          click() { listeners.click(); } });
+      }
+      return elements.get(id);
+    };
+    let currentLocale = 'en';
+    const context = vm.createContext({
+      BroadcastChannel: Channel, crypto: globalThis.crypto, setTimeout, clearTimeout, setInterval, clearInterval,
+      document: { getElementById: element, documentElement: {}, visibilityState: 'visible', addEventListener() {} },
+      fetch: async (url) => ({ ok: true, json: async () => (url === '/app-context' ? { context: { uiLocale: currentLocale } } : { state: 'on' }) }),
+    });
+    const main = new Channel('agy-acp');
+    const savedPaths = [];
+    const cliActions = [];
+    const account = { signedIn: true, canSignIn: true, canSignOut: true, busy: null };
+    main.onmessage = ({ data }) => {
+      if (data.type === 'detect-request') {
+        main.postMessage({ type: 'detect-ack', reqId: data.reqId });
+        main.postMessage({ type: 'detect-result', reqId: data.reqId, snapshot: { ok: true, account,
+          result: { available: true, version: '1.5.9', path: '/usr/local/bin/agy' }, signInRequired: false, publish: { status: 'published' }, checkedAt: 1 } });
+      }
+      if (data.type === 'cli-state-request') main.postMessage({ type: 'cli-state' });
+      if (data.type === 'cli-maintenance') {
+        cliActions.push(data.action);
+        main.postMessage({ type: 'cli-state', reqId: data.reqId, action: data.action, active: false, result: { state: 'current', version: '1.5.9' } });
+      }
+      if (data.type === 'account-request') {
+        main.postMessage({ type: 'account-ack', reqId: data.reqId });
+        main.postMessage({ type: 'account-result', reqId: data.reqId, op: data.op, account });
+      }
+      if (data.type === 'custom-path-request') {
+        savedPaths.push(data.path);
+        main.postMessage({ type: 'custom-path-ack', reqId: data.reqId });
+        if (data.path === 'bad') {
+          main.postMessage({ type: 'custom-path-result', reqId: data.reqId, ok: false, error: 'not-absolute' });
+        } else if (data.path === '/gone/agy') {
+          main.postMessage({ type: 'custom-path-result', reqId: data.reqId, ok: true, snapshot: { ok: true, account,
+            result: { available: false, reason: 'custom-path-unavailable', customPath: '/gone/agy', customPathConfigured: true },
+            signInRequired: false, publish: { status: 'published' }, checkedAt: 2 } });
+        } else {
+          const customPath = data.path || undefined;
+          main.postMessage({ type: 'custom-path-result', reqId: data.reqId, ok: true, snapshot: { ok: true, account,
+            result: { available: true, version: customPath ? '9.9.9' : '1.5.9', path: customPath || '/usr/local/bin/agy', ...(customPath ? { customPath, customPathConfigured: true } : {}) },
+            signInRequired: false, publish: { status: 'published' }, checkedAt: 3 } });
+        }
+      }
+    };
+    context.window = context;
+    vm.runInContext(fs.readFileSync(path.join(root, 'cli-settings.js'), 'utf8'), context, { filename: 'cli-settings.js' });
+    vm.runInContext(fs.readFileSync(path.join(root, 'settings.js'), 'utf8'), context, { filename: 'settings.js' });
+
+    await waitFor(() => element('version').textContent === '1.5.9', 3_000, 'initial detect');
+    assert.equal(element('custom-path-reset').hidden, true);
+    assert.equal(element('custom-path-save').disabled, true, 'Save is disabled when unchanged');
+
+    // IME Enter must not submit; typing enables Save and invalid path surfaces inline error that re-translates on locale change.
+    element('custom-path-input').value = 'bad';
+    element('custom-path-input').listeners.input();
+    assert.equal(element('custom-path-save').disabled, false);
+    element('custom-path-input').listeners.keydown({ key: 'Enter', isComposing: true });
+    assert.deepEqual(savedPaths, []);
+    element('custom-path-save').click();
+    await waitFor(() => element('custom-path-note').textContent.includes('absolute path'), 3_000, 'validation error');
+    assert.equal(element('custom-path-note').attributes['data-tone'], 'error');
+    currentLocale = 'zh-CN';
+    main.postMessage({ type: 'locale-changed' });
+    await waitFor(() => element('custom-path-note').textContent.includes('绝对路径'), 3_000, 'note re-translated to zh-CN');
+    currentLocale = 'en';
+    main.postMessage({ type: 'locale-changed' });
+    await waitFor(() => element('custom-path-note').textContent.includes('absolute path'), 3_000, 'note re-translated back to en');
+
+    // Valid path updates version, triggers a fresh CLI update check, and shows Reset button.
+    element('custom-path-input').value = '/opt/custom/agy';
+    element('custom-path-input').listeners.input();
+    element('custom-path-save').click();
+    await waitFor(() => element('version').textContent === '9.9.9', 3_000, 'saved custom path');
+    await waitFor(() => cliActions.filter((a) => a === 'check').length >= 1, 3_000, 'CLI update check re-ran after path change');
+    assert.equal(element('custom-path-reset').hidden, false);
+    assert.equal(element('custom-path-save').disabled, true);
+
+    // Unavailable custom path hides "Install from official source" and shows Path unavailable badge.
+    element('custom-path-input').value = '/gone/agy';
+    element('custom-path-input').listeners.input();
+    element('custom-path-save').click();
+    await waitFor(() => element('badge').textContent === 'Path unavailable', 3_000, 'unavailable badge');
+    assert.equal(element('cli-action').hidden, true, 'Install button is hidden when custom path is unavailable');
+    assert.equal(element('custom-path-reset').hidden, false);
+
+    // Reset sends empty path and restores auto-detection.
+    const checksBeforeReset = cliActions.filter((a) => a === 'check').length;
+    element('custom-path-reset').click();
+    await waitFor(() => element('version').textContent === '1.5.9', 3_000, 'reset to auto-detect');
+    // The path change runs a fresh CLI check; let its reply land first, or it can overwrite the
+    // update state injected below and unlock the path again (seen on Windows under parallel load).
+    await waitFor(() => cliActions.filter((a) => a === 'check').length > checksBeforeReset, 3_000, 'CLI update check re-ran after reset');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(element('custom-path-reset').hidden, true);
+    assert.deepEqual(savedPaths, ['bad', '/opt/custom/agy', '/gone/agy', '']);
+
+    // After installing A, selecting an older B clears "Installed" and triggers a fresh update check;
+    // active install/update locks the custom path controls.
+    const checksBefore = cliActions.filter((a) => a === 'check').length;
+    main.postMessage({ type: 'cli-state', reqId: 'inst-1', action: 'update', active: true });
+    await waitFor(() => element('custom-path-input').disabled === true, 3_000, 'path locked during update');
+    assert.equal(element('custom-path-save').disabled, true);
+    assert.equal(element('custom-path-reset').disabled, true);
+    main.postMessage({ type: 'cli-state', reqId: 'inst-1', action: 'update', active: false, result: { state: 'installed', version: '2.0.0' } });
+    await waitFor(() => element('cli-status').textContent === 'Installed 2.0.0', 3_000, 'installed status shown');
+    assert.equal(element('custom-path-input').disabled, false);
+
+    element('custom-path-input').value = '/opt/older/agy';
+    element('custom-path-input').listeners.input();
+    element('custom-path-save').click();
+    await waitFor(() => cliActions.filter((a) => a === 'check').length > checksBefore, 3_000, 'fresh check triggered after switching from installed binary');
+    assert.notEqual(element('cli-status').textContent, 'Installed 2.0.0');
+  });
+
+  test('worker.js serializes overlapping setCustomPath calls and cancels active login on path switch', async (t) => {
+    const stateFile = path.join(os.tmpdir(), `agy-serial-state-${process.pid}-${Date.now()}`);
+    t.after(() => {
+      fs.rmSync(stateFile, { force: true });
+      fs.rmSync(stateFile + '.log', { force: true });
+    });
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_STATE: stateFile, FAKE_AGY_LOGIN: 'hang' } });
+    const dir = path.join(fixture.dir, 'bins');
+    fs.mkdirSync(dir);
+    const script = path.join(dir, 'fake.js');
+    fs.writeFileSync(script, FAKE_AGY_SOURCE, 'utf8');
+    let binA;
+    let binB;
+    if (isWin) {
+      binA = path.join(dir, 'agy-a.cmd');
+      fs.writeFileSync(binA, `@set FAKE_AGY_VERSION=1.1.1\r\n@"${process.execPath}" -e "setTimeout(()=>{}, 150)"\r\n@"${process.execPath}" "${script}" %*\r\n`);
+      binB = path.join(dir, 'agy-b.cmd');
+      fs.writeFileSync(binB, `@set FAKE_AGY_VERSION=2.2.2\r\n@set FAKE_AGY_LOGIN=\r\n@"${process.execPath}" "${script}" %*\r\n`);
+    } else {
+      binA = path.join(dir, 'agy-a');
+      fs.writeFileSync(binA, `#!/bin/sh\nsleep 0.15\nFAKE_AGY_VERSION=1.1.1 exec "${process.execPath}" "${script}" "$@"\n`);
+      fs.chmodSync(binA, 0o755);
+      binB = path.join(dir, 'agy-b');
+      fs.writeFileSync(binB, `#!/bin/sh\nFAKE_AGY_VERSION=2.2.2 FAKE_AGY_LOGIN= exec "${process.execPath}" "${script}" "$@"\n`);
+      fs.chmodSync(binB, 0o755);
+    }
+
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+
+    // Start a hanging login on the default binary, then fire overlapping saves A (slow) and B (fast).
+    const loginPending = worker.call({ jsonrpc: '2.0', id: 1, method: 'login', params: {} });
+    await waitFor(() => fs.existsSync(stateFile + '.log') && fs.readFileSync(stateFile + '.log', 'utf8').includes('authenticate:oauth-personal'), 5_000, 'login started');
+
+    const saveA = worker.call({ jsonrpc: '2.0', id: 2, method: 'setCustomPath', params: { path: binA, locale: 'en' } });
+    const saveB = worker.call({ jsonrpc: '2.0', id: 3, method: 'setCustomPath', params: { path: binB, locale: 'en' } });
+    const [loginResult, resA, resB] = await Promise.all([loginPending, saveA, saveB]);
+    assert.deepEqual(loginResult.result, { ok: false, error: 'cancelled' });
+    assert.equal(resA.result.ok, true);
+    assert.equal(resA.result.detection.version, '1.1.1');
+    assert.equal(resB.result.ok, true);
+    assert.equal(resB.result.detection.version, '2.2.2');
+
+    const finalDetect = await worker.call({ jsonrpc: '2.0', id: 4, method: 'detect', params: { locale: 'en' } });
+    assert.equal(finalDetect.result.version, '2.2.2');
+    assert.ok(samePath(finalDetect.result.customPath, binB));
+
+    // A new login on B must succeed right away (never stuck as 'busy').
+    const loginB = await worker.call({ jsonrpc: '2.0', id: 5, method: 'login', params: {} });
+    assert.equal(loginB.result.ok, true);
+  });
+
+  test('setCustomPath immediately cancels a sign-in stuck in ACP initialize', async (t) => {
+    const stateFile = path.join(os.tmpdir(), `agy-init-cancel-${process.pid}-${Date.now()}`);
+    t.after(() => {
+      fs.rmSync(stateFile, { force: true });
+      fs.rmSync(stateFile + '.log', { force: true });
+    });
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_STATE: stateFile, FAKE_AGY_LOGIN: 'hang-init' } });
+    const dir = path.join(fixture.dir, 'bins');
+    fs.mkdirSync(dir);
+    const script = path.join(dir, 'fake.js');
+    fs.writeFileSync(script, FAKE_AGY_SOURCE, 'utf8');
+    let binB;
+    if (isWin) {
+      binB = path.join(dir, 'agy-b.cmd');
+      fs.writeFileSync(binB, `@set FAKE_AGY_VERSION=2.2.2\r\n@set FAKE_AGY_LOGIN=\r\n@"${process.execPath}" "${script}" %*\r\n`);
+    } else {
+      binB = path.join(dir, 'agy-b');
+      fs.writeFileSync(binB, `#!/bin/sh\nFAKE_AGY_VERSION=2.2.2 FAKE_AGY_LOGIN= exec "${process.execPath}" "${script}" "$@"\n`);
+      fs.chmodSync(binB, 0o755);
+    }
+
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+
+    // Start login on default binary which hangs before replying to initialize.
+    const loginPending = worker.call({ jsonrpc: '2.0', id: 1, method: 'login', params: {} });
+    await waitFor(() => fs.existsSync(stateFile + '.log') && fs.readFileSync(stateFile + '.log', 'utf8').includes('initialize'), 5_000, 'login initialize sent');
+    const hungPid = readPid(fixture.pidFile);
+    assert.ok(hungPid, 'hung agy process started');
+
+    const startedAt = Date.now();
+    const saveB = worker.call({ jsonrpc: '2.0', id: 2, method: 'setCustomPath', params: { path: binB, locale: 'en' } });
+    const [loginResult, saveResult] = await Promise.all([loginPending, saveB]);
+    assert.ok(Date.now() - startedAt < 5_000, 'cancelled initialize without waiting for 45s timeout');
+    assert.deepEqual(loginResult.result, { ok: false, error: 'cancelled' });
+    assert.equal(saveResult.result.ok, true);
+    assert.equal(saveResult.result.detection.version, '2.2.2');
+    await waitFor(() => !isAlive(hungPid), 3_000, 'hung initialize agy killed');
+
+    const loginB = await worker.call({ jsonrpc: '2.0', id: 3, method: 'login', params: {} });
+    assert.equal(loginB.result.ok, true);
+  });
+
+  test('main.js serializes saves, drops stale login after path switch, and blocks path changes during update', async () => {
+    class Channel {
+      static all = [];
+      constructor(name) { this.name = name; this.onmessage = null; Channel.all.push(this); }
+      postMessage(data) {
+        const copy = JSON.parse(JSON.stringify(data));
+        for (const other of Channel.all) {
+          if (other !== this && other.name === this.name && other.onmessage) setTimeout(() => other.onmessage({ data: copy }), 0);
+        }
+      }
+    }
+    const puts = [];
+    const cancels = [];
+    let resolveLoginA;
+    let resolveSaveA;
+    let resolveUpdate;
+    let loginCalls = 0;
+    const context = vm.createContext({
+      BroadcastChannel: Channel, setTimeout, clearTimeout,
+      cindy: {
+        request: async () => ({ ok: true, context: { locale: 'en', uiLocale: 'en' } }),
+        node: {
+          request: async (request) => {
+            if (request.method === 'detect') return { ok: true, result: { available: true, path: '/bin/agy', version: '1.0.0' } };
+            if (request.method === 'listModels') return { ok: true, result: { supported: true, models: [{ id: 'm', name: 'M' }] } };
+            if (request.method === 'usage') return { ok: true, result: null };
+            if (request.method === 'login') {
+              loginCalls += 1;
+              if (loginCalls === 1) return new Promise((resolve) => { resolveLoginA = resolve; });
+              return { ok: true, result: { ok: true, tier: { name: 'New Tier' } } };
+            }
+            if (request.method === 'cancelLogin') {
+              cancels.push(true);
+              return { ok: true, result: { ok: true, cancelled: true } };
+            }
+            if (request.method === 'setCustomPath') {
+              if (request.params.path === '/opt/agy-a') {
+                return new Promise((resolve) => {
+                  resolveSaveA = () => resolve({ ok: true, result: { ok: true, customPath: '/opt/agy-a',
+                    detection: { available: true, path: '/opt/agy-a', customPath: '/opt/agy-a', customPathConfigured: true, version: '1.5.0' } } });
+                });
+              }
+              return { ok: true, result: { ok: true, customPath: '/opt/agy-b',
+                detection: { available: true, path: '/opt/agy-b', customPath: '/opt/agy-b', customPathConfigured: true, version: '2.0.0' } } };
+            }
+            if (request.method === 'cliMaintenance' && request.params.action === 'update') {
+              return new Promise((resolve) => {
+                resolveUpdate = () => resolve({ ok: true, result: { state: 'installed', version: '2.1.0' } });
+              });
+            }
+            return { ok: false };
+          },
+        },
+        onHostMessage: () => () => {},
+      },
+      fetch: async (url, init) => {
+        if (url === '/kv' && !init) return { ok: true, json: async () => ({}) };
+        if (url === '/harnesses') puts.push(JSON.parse(init.body).harnesses[0]);
+        return { ok: true, status: 204 };
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context, { filename: 'main.js' });
+    await waitFor(() => puts.length > 0, 3_000, 'initial publish');
+
+    const page = new Channel('agy-acp');
+    const received = [];
+    page.onmessage = (event) => received.push(event.data);
+
+    // Start login on initial binary, then fire overlapping saves A (slow) and B (fast).
+    page.postMessage({ type: 'account-request', reqId: 'login-a', op: 'login' });
+    await waitFor(() => typeof resolveLoginA === 'function', 3_000, 'login A started');
+
+    page.postMessage({ type: 'custom-path-request', reqId: 'save-a', path: '/opt/agy-a' });
+    page.postMessage({ type: 'custom-path-request', reqId: 'save-b', path: '/opt/agy-b' });
+    await waitFor(() => typeof resolveSaveA === 'function', 3_000, 'save A started');
+    resolveSaveA();
+    await waitFor(() => received.some((m) => m.type === 'custom-path-result' && m.reqId === 'save-b'), 3_000, 'save B finished after A');
+
+    // Final published version must be B (2.0.0), and old login must have been cancelled.
+    assert.equal(puts.at(-1).version, '2.0.0');
+    assert.ok(cancels.length >= 1, 'cancelLogin was called on path switch');
+
+    // Late resolution of A's login must not taint B or block a new login on B.
+    resolveLoginA({ ok: true, result: { ok: true, tier: { name: 'Old Tier' } } });
+    await waitFor(() => received.some((m) => m.type === 'account-result' && m.reqId === 'login-a'), 3_000, 'stale login settled');
+    assert.equal(received.find((m) => m.type === 'account-result' && m.reqId === 'login-a').error, 'cancelled');
+
+    page.postMessage({ type: 'account-request', reqId: 'login-b', op: 'login' });
+    await waitFor(() => received.some((m) => m.type === 'account-result' && m.reqId === 'login-b'), 3_000, 'login B succeeded');
+    const loginBResult = received.find((m) => m.type === 'account-result' && m.reqId === 'login-b');
+    assert.equal(loginBResult.error, undefined);
+    assert.equal(loginBResult.account.tier, 'New Tier');
+
+    // Path changes are rejected with 'busy' while a CLI update is active.
+    page.postMessage({ type: 'cli-maintenance', reqId: 'upd-1', action: 'update', version: '2.1.0' });
+    await waitFor(() => typeof resolveUpdate === 'function', 3_000, 'update active');
+    page.postMessage({ type: 'custom-path-request', reqId: 'save-during-upd', path: '/opt/agy-b' });
+    await waitFor(() => received.some((m) => m.type === 'custom-path-result' && m.reqId === 'save-during-upd'), 3_000, 'blocked during update');
+    assert.equal(received.find((m) => m.type === 'custom-path-result' && m.reqId === 'save-during-upd').error, 'busy');
+    resolveUpdate();
+  });
+  test('worker.js refuses sign-in and sign-out while a custom path is being saved', async (t) => {
+    const stateFile = path.join(os.tmpdir(), `agy-save-busy-${process.pid}-${Date.now()}`);
+    t.after(() => {
+      fs.rmSync(stateFile, { force: true });
+      fs.rmSync(stateFile + '.log', { force: true });
+    });
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_STATE: stateFile } });
+    fs.writeFileSync(stateFile, 'signed-in');
+    const dir = path.join(fixture.dir, 'bins');
+    fs.mkdirSync(dir);
+    const script = path.join(dir, 'fake.js');
+    fs.writeFileSync(script, FAKE_AGY_SOURCE, 'utf8');
+    // The new binary answers `--version` slowly, so the save stays pending while the account requests arrive.
+    let slowBin;
+    if (isWin) {
+      slowBin = path.join(dir, 'agy-slow.cmd');
+      fs.writeFileSync(slowBin, `@set FAKE_AGY_VERSION=3.3.3\r\n@"${process.execPath}" -e "setTimeout(()=>{}, 400)"\r\n@"${process.execPath}" "${script}" %*\r\n`);
+    } else {
+      slowBin = path.join(dir, 'agy-slow');
+      fs.writeFileSync(slowBin, `#!/bin/sh\nsleep 0.4\nFAKE_AGY_VERSION=3.3.3 exec "${process.execPath}" "${script}" "$@"\n`);
+      fs.chmodSync(slowBin, 0o755);
+    }
+
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+
+    const save = worker.call({ jsonrpc: '2.0', id: 1, method: 'setCustomPath', params: { path: slowBin, locale: 'en' } });
+    const logout = await worker.call({ jsonrpc: '2.0', id: 2, method: 'logout', params: {} });
+    const login = await worker.call({ jsonrpc: '2.0', id: 3, method: 'login', params: {} });
+    assert.deepEqual(logout.result, { ok: false, error: 'busy' });
+    assert.deepEqual(login.result, { ok: false, error: 'busy' });
+    assert.equal((await save).result.ok, true);
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), 'signed-in', 'neither request reached an agy');
+
+    // Once the save is over, the same request signs out on the new binary.
+    const after = await worker.call({ jsonrpc: '2.0', id: 4, method: 'logout', params: {} });
+    assert.deepEqual(after.result, { ok: true });
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), 'signed-out');
+  });
+
+  test('main.js refuses sign-in and sign-out during a custom path save, and a sign-out asked for the replaced path', async () => {
+    class Channel {
+      static all = [];
+      constructor(name) { this.name = name; this.onmessage = null; Channel.all.push(this); }
+      postMessage(data) {
+        const copy = JSON.parse(JSON.stringify(data));
+        for (const other of Channel.all) {
+          if (other !== this && other.name === this.name && other.onmessage) setTimeout(() => other.onmessage({ data: copy }), 0);
+        }
+      }
+    }
+    const puts = [];
+    const workerCalls = [];
+    let resolveSave;
+    const context = vm.createContext({
+      BroadcastChannel: Channel, setTimeout, clearTimeout,
+      cindy: {
+        request: async () => ({ ok: true, context: { locale: 'en', uiLocale: 'en' } }),
+        node: {
+          request: async (request) => {
+            workerCalls.push(request.method);
+            if (request.method === 'detect') return { ok: true, result: { available: true, path: '/bin/agy', version: '1.0.0' } };
+            if (request.method === 'listModels') return { ok: true, result: { supported: true, models: [{ id: 'm', name: 'M' }] } };
+            if (request.method === 'usage') return { ok: true, result: null };
+            if (request.method === 'account') return { ok: true, result: { supported: true, signedIn: true, canSignIn: true, canSignOut: true } };
+            if (request.method === 'login' || request.method === 'logout') return { ok: true, result: { ok: true } };
+            if (request.method === 'setCustomPath') {
+              return new Promise((resolve) => {
+                resolveSave = () => resolve({ ok: true, result: { ok: true, customPath: '/opt/agy-b',
+                  detection: { available: true, path: '/opt/agy-b', customPath: '/opt/agy-b', customPathConfigured: true, version: '2.0.0' } } });
+              });
+            }
+            return { ok: false };
+          },
+        },
+        onHostMessage: () => () => {},
+      },
+      fetch: async (url, init) => {
+        if (url === '/kv' && !init) return { ok: true, json: async () => ({}) };
+        if (url === '/harnesses') puts.push(JSON.parse(init.body).harnesses[0]);
+        return { ok: true, status: 204 };
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context, { filename: 'main.js' });
+    await waitFor(() => puts.length > 0, 3_000, 'initial publish');
+
+    const page = new Channel('agy-acp');
+    const received = [];
+    page.onmessage = (event) => received.push(event.data);
+    const resultOf = (reqId) => received.find((m) => m.type === 'account-result' && m.reqId === reqId);
+
+    page.postMessage({ type: 'custom-path-request', reqId: 'save', path: '/opt/agy-b' });
+    await waitFor(() => typeof resolveSave === 'function', 3_000, 'save started');
+    page.postMessage({ type: 'account-request', reqId: 'out-1', op: 'logout' });
+    page.postMessage({ type: 'account-request', reqId: 'in-1', op: 'login' });
+    await waitFor(() => resultOf('out-1') && resultOf('in-1'), 3_000, 'account requests answered');
+    assert.equal(resultOf('out-1').error, 'busy');
+    assert.equal(resultOf('in-1').error, 'busy');
+    assert.ok(!workerCalls.includes('logout') && !workerCalls.includes('login'), 'neither request reached the worker');
+
+    resolveSave();
+    await waitFor(() => received.some((m) => m.type === 'custom-path-result' && m.reqId === 'save'), 3_000, 'save finished');
+    const generation = received.find((m) => m.type === 'custom-path-result' && m.reqId === 'save').snapshot.generation;
+    assert.equal(typeof generation, 'number');
+
+    // A sign-out confirmed for the state shown before the switch is refused, even when it only arrives after the save.
+    page.postMessage({ type: 'account-request', reqId: 'out-stale', op: 'logout', generation: generation - 1 });
+    await waitFor(() => resultOf('out-stale'), 3_000, 'stale logout answered');
+    assert.equal(resultOf('out-stale').error, 'stale');
+    assert.ok(!workerCalls.includes('logout'), 'the stale request did not reach the worker');
+
+    // The same request for the state of the new executable goes through.
+    page.postMessage({ type: 'account-request', reqId: 'out-2', op: 'logout', generation });
+    await waitFor(() => resultOf('out-2'), 3_000, 'logout after the save');
+    assert.equal(resultOf('out-2').error, undefined);
+    assert.ok(workerCalls.includes('logout'));
+  });
+
+  test('setCustomPath still finishes when the cancelled sign-in ignores SIGTERM', async (t) => {
+    if (isWin) {
+      t.skip('Windows stops agy with taskkill /F, there is no SIGTERM to ignore');
+      return;
+    }
+    const stateFile = path.join(os.tmpdir(), `agy-ignore-term-${process.pid}-${Date.now()}`);
+    t.after(() => {
+      fs.rmSync(stateFile, { force: true });
+      fs.rmSync(stateFile + '.log', { force: true });
+    });
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_STATE: stateFile, FAKE_AGY_LOGIN: 'hang-init', FAKE_AGY_IGNORE_TERM: '1' } });
+    const dir = path.join(fixture.dir, 'bins');
+    fs.mkdirSync(dir);
+    const script = path.join(dir, 'fake.js');
+    fs.writeFileSync(script, FAKE_AGY_SOURCE, 'utf8');
+    const binB = path.join(dir, 'agy-b');
+    fs.writeFileSync(binB, `#!/bin/sh\nFAKE_AGY_VERSION=2.2.2 FAKE_AGY_LOGIN= FAKE_AGY_IGNORE_TERM= exec "${process.execPath}" "${script}" "$@"\n`);
+    fs.chmodSync(binB, 0o755);
+
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+
+    // The default binary never answers `initialize` and ignores SIGTERM.
+    const loginPending = worker.call({ jsonrpc: '2.0', id: 1, method: 'login', params: {} });
+    await waitFor(() => fs.existsSync(stateFile + '.log') && fs.readFileSync(stateFile + '.log', 'utf8').includes('initialize'), 5_000, 'login initialize sent');
+    const hungPid = readPid(fixture.pidFile);
+    assert.ok(hungPid, 'hung agy process started');
+    t.after(() => {
+      try { process.kill(hungPid, 'SIGKILL'); } catch { /* already gone */ }
+    });
+
+    const startedAt = Date.now();
+    const saveB = worker.call({ jsonrpc: '2.0', id: 2, method: 'setCustomPath', params: { path: binB, locale: 'en' } });
+    const [loginResult, saveResult] = await Promise.all([loginPending, saveB]);
+    assert.ok(Date.now() - startedAt < 10_000, 'the cancelled sign-in is force-stopped, not waited for until the 45 s ACP timeout');
+    assert.deepEqual(loginResult.result, { ok: false, error: 'cancelled' });
+    assert.equal(saveResult.result.ok, true);
+    assert.equal(saveResult.result.detection.version, '2.2.2');
+    await waitFor(() => !isAlive(hungPid), 3_000, 'the agy that ignored SIGTERM was killed');
+  });
+
+  test('settings.js adopts a path saved in another window while its own save waits, and keeps it when its own save fails', async () => {
+    class Channel {
+      static all = [];
+      constructor(name) { this.name = name; this.onmessage = null; this.listeners = []; Channel.all.push(this); }
+      addEventListener(type, listener) { if (type === 'message') this.listeners.push(listener); }
+      postMessage(data) {
+        const copy = JSON.parse(JSON.stringify(data));
+        for (const other of Channel.all) {
+          if (other === this || other.name !== this.name) continue;
+          setTimeout(() => {
+            other.onmessage?.({ data: copy });
+            for (const listener of other.listeners) listener({ data: copy });
+          }, 0);
+        }
+      }
+    }
+    const elements = new Map();
+    const element = (id) => {
+      if (!elements.has(id)) {
+        const listeners = {};
+        elements.set(id, { id, value: '', placeholder: '', textContent: '', hidden: false, disabled: false, attributes: {}, dataset: {}, listeners,
+          setAttribute(name, value) { this.attributes[name] = value; },
+          addEventListener(type, listener) { listeners[type] = listener; },
+          focus() {},
+          click() { listeners.click(); } });
+      }
+      return elements.get(id);
+    };
+    const context = vm.createContext({
+      BroadcastChannel: Channel, crypto: globalThis.crypto, setTimeout, clearTimeout, setInterval, clearInterval,
+      document: { getElementById: element, documentElement: {}, visibilityState: 'visible', addEventListener() {} },
+      fetch: async (url) => ({ ok: true, json: async () => (url === '/app-context' ? { context: { uiLocale: 'en' } } : { state: 'on' }) }),
+    });
+    const main = new Channel('agy-acp');
+    const account = { signedIn: true, canSignIn: true, canSignOut: true, busy: null };
+    const snapshotFor = (version, customPath) => ({ ok: true, account,
+      result: { available: true, version, path: customPath || '/usr/local/bin/agy', ...(customPath ? { customPath, customPathConfigured: true } : {}) },
+      signInRequired: false, publish: { status: 'published' }, checkedAt: 1 });
+    let heldReqId = null;
+    main.onmessage = ({ data }) => {
+      if (data.type === 'detect-request') {
+        main.postMessage({ type: 'detect-ack', reqId: data.reqId });
+        main.postMessage({ type: 'detect-result', reqId: data.reqId, snapshot: snapshotFor('1.5.9') });
+      }
+      if (data.type === 'cli-state-request') main.postMessage({ type: 'cli-state' });
+      if (data.type === 'account-request') {
+        main.postMessage({ type: 'account-ack', reqId: data.reqId });
+        main.postMessage({ type: 'account-result', reqId: data.reqId, op: data.op, account });
+      }
+      if (data.type === 'custom-path-request') {
+        // This window's save of C waits for its answer, as another window's save of B goes through first.
+        heldReqId = data.reqId;
+        main.postMessage({ type: 'custom-path-ack', reqId: data.reqId });
+      }
+    };
+    context.window = context;
+    vm.runInContext(fs.readFileSync(path.join(root, 'cli-settings.js'), 'utf8'), context, { filename: 'cli-settings.js' });
+    vm.runInContext(fs.readFileSync(path.join(root, 'settings.js'), 'utf8'), context, { filename: 'settings.js' });
+    await waitFor(() => element('version').textContent === '1.5.9', 3_000, 'initial detect');
+
+    element('custom-path-input').value = '/opt/c/agy';
+    element('custom-path-input').listeners.input();
+    element('custom-path-save').click();
+    await waitFor(() => heldReqId !== null, 3_000, 'save of C sent');
+
+    main.postMessage({ type: 'custom-path-result', reqId: 'other-window', ok: true, snapshot: snapshotFor('9.9.9', '/opt/b/agy') });
+    await waitFor(() => element('version').textContent === '9.9.9', 3_000, 'path saved in the other window is shown while the local save waits');
+
+    main.postMessage({ type: 'custom-path-result', reqId: heldReqId, ok: false, error: 'not-runnable' });
+    await waitFor(() => element('custom-path-note').attributes['data-tone'] === 'error', 3_000, 'error of the local save');
+    assert.equal(element('version').textContent, '9.9.9', 'the failed save does not bring the old path back');
+    assert.equal(element('custom-path-reset').hidden, false, 'a custom path is configured');
+    assert.equal(element('custom-path-input').value, '/opt/c/agy', 'what the user typed is kept for correction');
+    assert.equal(element('custom-path-save').disabled, false);
+  });
+
+  test('agy-acp launches the configured binary and offers steering through it', async (t) => {
+    // The agy on PATH is the plain fake (no steering); only the configured binary identifies as a steering-capable agy.
+    const fixture = makeFixture(t);
+    const customDir = path.join(fixture.dir, 'custom');
+    fs.mkdirSync(customDir);
+    const callsFile = path.join(fixture.dir, 'steering.calls');
+    const script = path.join(customDir, 'steering-agy.js');
+    fs.writeFileSync(script, `'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === '--version') {
+  process.stdout.write('agy 1.5.13\\n');
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(callsFile)}, args.join(' ') + '\\n');
+process.stdin.on('data', (chunk) => {
+  for (const line of chunk.toString('utf8').split('\\n').filter(Boolean)) {
+    const message = JSON.parse(line);
+    if (message.method === 'initialize') {
+      const agentInfo = { name: 'Antigravity ACP Server', version: '1.5.13' };
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: 1, agentInfo } }) + '\\n');
+    }
+  }
+});
+process.stdin.on('end', () => process.exit(0));
+`, 'utf8');
+    let customBin;
+    if (isWin) {
+      customBin = path.join(customDir, 'steering-agy.cmd');
+      fs.writeFileSync(customBin, `@"${process.execPath}" "${script}" %*\r\n`);
+    } else {
+      customBin = path.join(customDir, 'steering-agy');
+      fs.writeFileSync(customBin, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+      fs.chmodSync(customBin, 0o755);
+    }
+
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+    const saved = await worker.call({ jsonrpc: '2.0', id: 1, method: 'setCustomPath', params: { path: customBin, locale: 'en' } });
+    assert.equal(saved.result.ok, true);
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.text().includes('\n'), 8_000, 'initialize answer');
+    const init = JSON.parse(bridge.stdout.text().split('\n')[0]);
+    assert.equal(init.result.agentInfo.name, 'Antigravity ACP Server', 'the answer comes from the configured binary');
+    assert.deepEqual(init.result._meta, { steering: { supported: true } }, 'the steering relay is in the path');
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+    assert.match(fs.readFileSync(callsFile, 'utf8'), /acp --disable-telemetry/);
+  });
+
+  test('the configured binary is the one the remote-workspace entry checks and starts', async (t) => {
+    const launchFile = path.join(os.tmpdir(), `agy-custom-remote-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
+    t.after(() => fs.rmSync(launchFile, { force: true }));
+    // The agy on PATH is too old for a remote workspace (0.2.2); only the configured binary reports 1.5.13.
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_LAUNCHFILE: launchFile } });
+    const customDir = path.join(fixture.dir, 'custom');
+    fs.mkdirSync(customDir);
+    const customScript = path.join(customDir, 'custom-agy.js');
+    fs.writeFileSync(customScript, FAKE_AGY_SOURCE, 'utf8');
+    const callsFile = path.join(fixture.dir, 'custom-remote.calls');
+    let customBin;
+    if (isWin) {
+      customBin = path.join(customDir, 'my-agy.cmd');
+      fs.writeFileSync(customBin, `@set FAKE_AGY_VERSION=1.5.13\r\n@echo %*>>"${callsFile}"\r\n@"${process.execPath}" "${customScript}" %*\r\n`);
+    } else {
+      customBin = path.join(customDir, 'my-agy');
+      fs.writeFileSync(customBin, `#!/bin/sh\necho "$@" >> "${callsFile}"\nFAKE_AGY_VERSION=1.5.13 exec "${process.execPath}" "${customScript}" "$@"\n`);
+      fs.chmodSync(customBin, 0o755);
+    }
+
+    // Without a configured path, the agy on PATH is refused for a remote workspace.
+    const refused = startBridge(fixture.env, ['--cindy-remote-workspace']);
+    assert.notEqual((await refused.closed).code, 0);
+    assert.match(refused.stderr.text(), /1\.5\.13/);
+    assert.ok(!fs.existsSync(callsFile), 'the configured binary has not been used yet');
+
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+    const saved = await worker.call({ jsonrpc: '2.0', id: 1, method: 'setCustomPath', params: { path: customBin, locale: 'en' } });
+    assert.equal(saved.result.ok, true);
+    const callsAfterSave = fs.readFileSync(callsFile, 'utf8').trim().split(/\r?\n/).length;
+
+    const bridge = startBridge(fixture.env, ['--cindy-remote-workspace', '--cindy-guest-workspace']);
+    t.after(() => bridge.child.kill());
+    const messages = () => bridge.stdout.text().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const send = (message) => bridge.child.stdin.write(JSON.stringify(message) + '\n');
+    const reply = async (id, what) => {
+      await waitFor(() => messages().some((m) => m.id === id && !m.method), 8_000, what);
+      return messages().find((m) => m.id === id && !m.method);
+    };
+    bridge.child.stdin.write(INITIALIZE);
+    await reply(0, 'initialize answer');
+    const server = { type: 'http', name: 'cindy_exec', url: 'http://127.0.0.1:4711/mcp/cindy_exec', headers: [{ name: 'Authorization', value: 'Bearer task-secret' }] };
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/shadow/p', mcpServers: [server] } });
+    assert.deepEqual((await reply(1, 'session/new answer')).result, { sessionId: 'sess-1', configOptions: [] });
+    const launches = fs.readFileSync(callsFile, 'utf8').trim().split(/\r?\n/).slice(callsAfterSave);
+    assert.ok(launches.some((line) => /acp --disable-telemetry$/.test(line)), `the plain ACP process started the configured binary: ${launches}`);
+    assert.ok(launches.some((line) => /--agent cindy-remote$/.test(line)), `the restricted session process started the configured binary: ${launches}`);
+    send({ jsonrpc: '2.0', id: 7, method: 'session/list', params: {} });
+    assert.equal((await reply(7, 'session/list refusal')).error.code, -32601);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('settings.js tags sign-in and sign-out with the state the user acted on, and drops a refusal note once it no longer applies', async () => {
+    class Channel {
+      static all = [];
+      constructor(name) { this.name = name; this.onmessage = null; this.listeners = []; Channel.all.push(this); }
+      addEventListener(type, listener) { if (type === 'message') this.listeners.push(listener); }
+      postMessage(data) {
+        const copy = JSON.parse(JSON.stringify(data));
+        for (const other of Channel.all) {
+          if (other === this || other.name !== this.name) continue;
+          setTimeout(() => {
+            other.onmessage?.({ data: copy });
+            for (const listener of other.listeners) listener({ data: copy });
+          }, 0);
+        }
+      }
+    }
+    const elements = new Map();
+    const element = (id) => {
+      if (!elements.has(id)) {
+        const listeners = {};
+        elements.set(id, { id, value: '', placeholder: '', textContent: '', hidden: false, disabled: false, attributes: {}, dataset: {}, listeners,
+          setAttribute(name, value) { this.attributes[name] = value; },
+          addEventListener(type, listener) { listeners[type] = listener; },
+          focus() {},
+          click() { listeners.click(); } });
+      }
+      return elements.get(id);
+    };
+    let wakeGate = null;
+    const context = vm.createContext({
+      BroadcastChannel: Channel, crypto: globalThis.crypto, setTimeout, clearTimeout, setInterval, clearInterval,
+      document: { getElementById: element, documentElement: {}, visibilityState: 'visible', addEventListener() {} },
+      fetch: async (url) => {
+        if (url === '/wake' && wakeGate) await wakeGate;
+        return { ok: true, json: async () => (url === '/app-context' ? { context: { uiLocale: 'en' } } : { state: 'on' }) };
+      },
+    });
+    const main = new Channel('agy-acp');
+    const account = { signedIn: true, canSignIn: true, canSignOut: true, busy: null };
+    const snapshotFor = (generation, version) => ({ ok: true, account, generation,
+      result: { available: true, version, path: '/usr/local/bin/agy' }, signInRequired: false, publish: { status: 'published' }, checkedAt: 1 });
+    const accountRequests = [];
+    let detectRequests = 0;
+    let refusal = null;
+    let heldReqId = null;
+    main.onmessage = ({ data }) => {
+      if (data.type === 'detect-request') {
+        detectRequests += 1;
+        main.postMessage({ type: 'detect-ack', reqId: data.reqId });
+        main.postMessage({ type: 'detect-result', reqId: data.reqId, snapshot: snapshotFor(3, '1.5.9') });
+      }
+      if (data.type === 'cli-state-request') main.postMessage({ type: 'cli-state' });
+      if (data.type === 'account-request') {
+        accountRequests.push(data);
+        main.postMessage({ type: 'account-ack', reqId: data.reqId });
+        main.postMessage({ type: 'account-result', reqId: data.reqId, op: data.op, account, ...(refusal && data.op === 'logout' ? { error: refusal } : {}) });
+      }
+      if (data.type === 'custom-path-request') {
+        heldReqId = data.reqId;
+        main.postMessage({ type: 'custom-path-ack', reqId: data.reqId });
+      }
+    };
+    context.window = context;
+    vm.runInContext(fs.readFileSync(path.join(root, 'cli-settings.js'), 'utf8'), context, { filename: 'cli-settings.js' });
+    vm.runInContext(fs.readFileSync(path.join(root, 'settings.js'), 'utf8'), context, { filename: 'settings.js' });
+    await waitFor(() => element('version').textContent === '1.5.9', 3_000, 'initial detect');
+    const signOut = () => {
+      element('account-logout').click();
+      element('account-confirm-yes').click();
+    };
+
+    // A refusal for a replaced path is explained, makes the page read its state again, and the explanation outlives that check.
+    refusal = 'stale';
+    const detectsBefore = detectRequests;
+    signOut();
+    await waitFor(() => accountRequests.some((request) => request.op === 'logout'), 3_000, 'sign-out sent');
+    assert.equal(accountRequests.find((request) => request.op === 'logout').generation, 3, 'the request names the state the page shows');
+    const logoutIndex = accountRequests.findIndex((request) => request.op === 'logout');
+    await waitFor(() => element('account-note').textContent.includes('executable changed'), 3_000, 'stale refusal explained');
+    await waitFor(() => detectRequests > detectsBefore, 3_000, 'the page read its state again');
+    await waitFor(() => accountRequests.slice(logoutIndex + 1).some((request) => request.op === 'status'), 3_000, 'sign-in checked again after the refresh');
+    assert.ok(element('account-note').textContent.includes('executable changed'), 'the refresh does not wipe the explanation');
+
+    // The request keeps the state the user confirmed on, even when the page shows another one by the time it is sent.
+    refusal = null;
+    let openWake;
+    wakeGate = new Promise((resolve) => { openWake = resolve; });
+    const requestsBefore = accountRequests.length;
+    signOut();
+    main.postMessage({ type: 'detect-result', reqId: 'other-view', snapshot: snapshotFor(4, '9.9.9') });
+    await waitFor(() => element('version').textContent === '9.9.9', 3_000, 'newer state shown while the request waits for /wake');
+    wakeGate = null;
+    openWake();
+    await waitFor(() => accountRequests.slice(requestsBefore).some((request) => request.op === 'logout'), 3_000, 'sign-out sent after /wake');
+    assert.equal(accountRequests.slice(requestsBefore).find((request) => request.op === 'logout').generation, 3, 'generation of the confirmation, not of the send');
+
+    // A refusal made while a save of our own waits does not outlive that save.
+    refusal = 'busy';
+    element('custom-path-input').value = '/opt/c/agy';
+    element('custom-path-input').listeners.input();
+    element('custom-path-save').click();
+    await waitFor(() => heldReqId !== null, 3_000, 'save sent');
+    signOut();
+    await waitFor(() => element('account-note').textContent.includes('hasn’t finished'), 3_000, 'busy refusal shown');
+    main.postMessage({ type: 'custom-path-result', reqId: heldReqId, ok: false, error: 'not-runnable' });
+    await waitFor(() => element('custom-path-note').attributes['data-tone'] === 'error', 3_000, 'save failed');
+    assert.equal(element('account-note').textContent, '', 'the busy note is gone once the save is over');
+
+    // Nor does it outlive a save that another window started and that failed.
+    signOut();
+    await waitFor(() => element('account-note').textContent.includes('hasn’t finished'), 3_000, 'busy refusal shown again');
+    main.postMessage({ type: 'custom-path-result', reqId: 'other-window', ok: false, error: 'not-runnable' });
+    await waitFor(() => element('account-note').textContent === '', 3_000, 'busy note gone after the other window’s save failed');
+  });
+
+  test('main.js never reuses a generation across restarts, so a restarted main.js refuses a sign-out asked for the previous one', async () => {
+    const boot = async () => {
+      class Channel {
+        static all = [];
+        constructor(name) { this.name = name; this.onmessage = null; Channel.all.push(this); }
+        postMessage(data) {
+          const copy = JSON.parse(JSON.stringify(data));
+          for (const other of Channel.all) {
+            if (other !== this && other.name === this.name && other.onmessage) setTimeout(() => other.onmessage({ data: copy }), 0);
+          }
+        }
+      }
+      const puts = [];
+      const workerCalls = [];
+      const context = vm.createContext({
+        BroadcastChannel: Channel, setTimeout, clearTimeout,
+        cindy: {
+          request: async () => ({ ok: true, context: { locale: 'en', uiLocale: 'en' } }),
+          node: {
+            request: async (request) => {
+              workerCalls.push(request.method);
+              if (request.method === 'detect') return { ok: true, result: { available: true, path: '/bin/agy', version: '1.0.0' } };
+              if (request.method === 'listModels') return { ok: true, result: { supported: true, models: [{ id: 'm', name: 'M' }] } };
+              if (request.method === 'usage') return { ok: true, result: null };
+              if (request.method === 'account') return { ok: true, result: { supported: true, signedIn: true, canSignIn: true, canSignOut: true } };
+              if (request.method === 'logout') return { ok: true, result: { ok: true } };
+              return { ok: false };
+            },
+          },
+          onHostMessage: () => () => {},
+        },
+        fetch: async (url, init) => {
+          if (url === '/kv' && !init) return { ok: true, json: async () => ({}) };
+          if (url === '/harnesses') puts.push(JSON.parse(init.body).harnesses[0]);
+          return { ok: true, status: 204 };
+        },
+      });
+      vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), context, { filename: 'main.js' });
+      await waitFor(() => puts.length > 0, 3_000, 'initial publish');
+      const page = new Channel('agy-acp');
+      const received = [];
+      page.onmessage = (event) => received.push(event.data);
+      page.postMessage({ type: 'detect-request', reqId: 'detect' });
+      await waitFor(() => received.some((m) => m.type === 'detect-result'), 3_000, 'detect result');
+      return { page, received, workerCalls, generation: received.find((m) => m.type === 'detect-result').snapshot.generation };
+    };
+
+    const first = await boot();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const second = await boot();
+    assert.ok(second.generation > first.generation, 'a later instance starts from a later generation');
+
+    // A page that still holds the first instance's generation asks the second one for a sign-out.
+    second.page.postMessage({ type: 'account-request', reqId: 'out-old', op: 'logout', generation: first.generation });
+    await waitFor(() => second.received.some((m) => m.type === 'account-result' && m.reqId === 'out-old'), 3_000, 'sign-out answered');
+    assert.equal(second.received.find((m) => m.type === 'account-result' && m.reqId === 'out-old').error, 'stale');
+    assert.ok(!second.workerCalls.includes('logout'), 'the stale request did not reach the worker');
+  });
+
 });
 
 test('usage polling returns quota and skips CLI self-update on Windows', async (t) => {
@@ -1298,7 +2521,7 @@ test('usage polling returns quota and skips CLI self-update on Windows', async (
   const worker = startWorker({ ...fixture.env, FAKE_AGY_LAUNCHFILE: launchFile });
   t.after(() => worker.close());
   const { result } = await worker.call({ jsonrpc: '2.0', id: 1, method: 'usage' });
-  assert.deepEqual(result.windows, [{ label: 'Test · weekly', remainingPercent: 50 }]);
+  assert.deepEqual(result.windows, [{ label: 'Test · weekly', remainingPercent: 50, windowMinutes: 10080 }]);
   assert.equal(fs.readFileSync(launchFile, 'utf8'), isWin ? 'true' : 'false');
 });
 
@@ -1308,11 +2531,13 @@ test('native /usage preserves exhausted groups and ignores model turns and disab
     { window: 'weekly', remaining_fraction: 0, reset_time: '2030-01-01T00:00:00Z' },
     { window: '5h', remaining_fraction: 0.5, disabled: true },
     { window: 'unreported', remaining_fraction: null },
-  ] }, { name: 'Claude/GPT', buckets: [{ window: '5h', remaining_fraction: 1 }] }] } };
+  ] }, { name: 'Claude/GPT', buckets: [{ window: '5h', remaining_fraction: 1 }, { window: 'monthly', remaining_fraction: 0.25 }] }] } };
   const usage = usageFromReport({ status: 'SUCCESS', num_turns: 0, command });
+  // Why: Cindy ranks quota urgency by windowMinutes; a period whose length is not certain must not get one.
   assert.deepEqual(usage.windows, [
-    { label: 'Gemini · weekly', remainingPercent: 0, resetsAt: Date.UTC(2030, 0, 1) },
-    { label: 'Claude/GPT · 5h', remainingPercent: 100 },
+    { label: 'Gemini · weekly', remainingPercent: 0, resetsAt: Date.UTC(2030, 0, 1), windowMinutes: 10080 },
+    { label: 'Claude/GPT · 5h', remainingPercent: 100, windowMinutes: 300 },
+    { label: 'Claude/GPT · monthly', remainingPercent: 25 },
   ]);
   assert.equal(usageFromReport({ status: 'SUCCESS', num_turns: 1, command }), null);
 });
@@ -1444,6 +2669,89 @@ describe('Antigravity local ACP relay', () => {
     request(5, '_session/steering', { prompt });
     assert.equal(client.at(-1).result.outcome, 'promptRequired');
     assert.equal(server.at(-1).id, lastSteer.id);
+  });
+
+  /**
+   * agy writes `notifications` notifications of about 1 KiB and exits while Cindy reads nothing, so the
+   * relay still holds output when agy's exit reaches it. Resolves with the bridge once agy is gone and the
+   * relay has had time to notice, or with null after skipping the test where the pipes are too small for
+   * agy to exit unread.
+   */
+  const agyExitsBeforeCindyReads = async (t, notifications) => {
+    const fixture = makeFixture(t);
+    fs.writeFileSync(path.join(fixture.dir, 'fake-agy.js'), `'use strict';
+require('node:fs').writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+const padding = 'x'.repeat(1000);
+for (let n = 0; n < ${notifications}; n++) {
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { n, padding } }) + '\\n');
+}
+process.stdout.write('', () => process.exit(0));
+`, 'utf8');
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdout.pause();
+    await waitFor(() => readPid(fixture.pidFile) !== null, 8_000, 'fake agy to start');
+    const pid = readPid(fixture.pidFile);
+    const exited = await waitFor(() => !isAlive(pid), 3_000, 'fake agy to exit').then(() => true, () => false);
+    if (!exited) {
+      t.skip('the pipes are too small for agy to exit before Cindy reads, so the exit this test targets cannot happen here');
+      return null;
+    }
+    // Let the relay learn of the exit and start closing while Cindy still reads nothing.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return bridge;
+  };
+  const notificationsOf = (bridge) => bridge.stdout.text().split('\n').filter(Boolean);
+
+  /**
+   * The relay keeps agy's output in its own buffers while Cindy is slow to read. The entry used to exit
+   * once stdout had room again, which dropped whatever those buffers still held. 300 KiB is more than the
+   * pipe to Cindy takes and less than the relay can hold, so most of it is still in the relay when agy's
+   * exit reaches it.
+   */
+  test('hands Cindy every notification agy wrote before it exited, even if Cindy reads late', { timeout: 20_000 }, async (t) => {
+    const notifications = 300;
+    const bridge = await agyExitsBeforeCindyReads(t, notifications);
+    if (!bridge) return;
+    bridge.child.stdout.resume();
+    const { code } = await bridge.closed;
+    const lines = notificationsOf(bridge);
+    assert.equal(lines.length, notifications, `${lines.length} of ${notifications} notifications reached Cindy`);
+    assert.ok(lines.every((line, n) => JSON.parse(line).params.n === n), 'notifications arrive in order');
+    assert.equal(code, 0, `exit code (stderr: ${bridge.stderr.text()})`);
+  });
+
+  /**
+   * With a little output left, stdout keeps part of it queued below its high-water mark, and no 'drain' event
+   * follows. The entry used to wait for one anyway, so the exit took the whole flush timeout (FLUSH_TIMEOUT_MS
+   * in agy-acp.js) after Cindy had read everything. The exit must come right after Cindy reads; half the
+   * timeout is a wide margin, not a budget.
+   * How much the pipes take before stdout keeps a queue varies with the load, so the burst grows until the
+   * relay is still running when Cindy reads. The first such burst leaves only a little queued.
+   */
+  test('exits right after Cindy has read the last notification, not after the flush timeout', { timeout: 40_000 }, async (t) => {
+    const flushTimeoutMs = 2_000;
+    let bridge = null;
+    let notifications = 130;
+    for (; notifications <= 210; notifications += 20) {
+      const attempt = await agyExitsBeforeCindyReads(t, notifications);
+      if (!attempt) return;
+      if (attempt.child.exitCode === null) {
+        bridge = attempt;
+        break;
+      }
+    }
+    if (!bridge) {
+      t.skip("the pipes hold all of agy's output, so the relay has nothing left to flush when Cindy reads");
+      return;
+    }
+    const resumedAt = Date.now();
+    bridge.child.stdout.resume();
+    const { code } = await bridge.closed;
+    const exitMs = Date.now() - resumedAt;
+    assert.equal(notificationsOf(bridge).length, notifications, 'every notification reaches Cindy');
+    assert.equal(code, 0, `exit code (stderr: ${bridge.stderr.text()})`);
+    assert.ok(exitMs < flushTimeoutMs / 2, `the bridge took ${exitMs} ms to exit after Cindy read everything; the flush timeout is ${flushTimeoutMs} ms`);
   });
 });
 
