@@ -52,6 +52,7 @@ const account = require('./agy-account.js');
 const { projectSettings } = require('./project-directories.js');
 const { mcpBudgetSettings } = require('./agy-mcp-budget.js');
 const { permissionSettings } = require('./agy-permissions.js');
+const { idleWatchdogSettings } = require('./agy-idle-watchdog.js');
 
 const HARNESS_ID = 'agy';
 /** Cindy waits 26 s for accountStatus; answer "unknown" before that rather than not at all. */
@@ -124,6 +125,13 @@ const handlers = {
   permissionSettings(params) {
     try {
       return permissionSettings(params);
+    } catch (error) {
+      return { error: error.message };
+    }
+  },
+  idleWatchdogSettings(params) {
+    try {
+      return idleWatchdogSettings(params);
     } catch (error) {
       return { error: error.message };
     }

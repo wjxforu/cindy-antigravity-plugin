@@ -819,6 +819,14 @@
         });
         return;
       }
+      if (data.type === 'idle-watchdog-request') {
+        channel.postMessage({ type: 'idle-watchdog-ack', reqId: data.reqId });
+        if (!remember(data.reqId)) return;
+        nodeCall('idleWatchdogSettings', { params: data.params, timeoutMs: 15000 }).then(function (result) {
+          channel.postMessage({ type: 'idle-watchdog-result', reqId: data.reqId, result: result });
+        });
+        return;
+      }
       if (data.type === 'detect-request') {
         channel.postMessage({ type: 'detect-ack', reqId: data.reqId });
         if (!remember(data.reqId)) return;

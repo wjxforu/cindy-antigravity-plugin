@@ -270,10 +270,25 @@ function createDaemonToolSettler({ disabled = false } = {}) {
     return rawLine;
   };
 
+  const abandonPrompts = (sessionId, promptIds = []) => {
+    if (disabled || typeof sessionId !== 'string' || !sessionId) return;
+    const state = sessions.get(sessionId);
+    if (!state) return;
+    for (const reqId of promptIds) {
+      pendingPrompts.delete(reqId);
+      state.activePromptIds.delete(reqId);
+    }
+    if (state.activePromptIds.size === 0) {
+      state.daemonHints.clear();
+      state.open.clear();
+    }
+  };
+
   return {
     enabled: !disabled,
     trackClientMessage,
     transformAgentMessage,
+    abandonPrompts,
   };
 }
 

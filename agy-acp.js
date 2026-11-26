@@ -29,6 +29,7 @@ const { ACP_ARGS, SKIP_PERMISSIONS_ARG, detectAgy, readCustomAgyConfig, resolveA
 const { readSkipPermissions } = require('./agy-permissions.js');
 const { createSessionStartRunner, injectPromptContext } = require('./agy-session-start.js');
 const { createDaemonToolSettler } = require('./agy-daemon-tools.js');
+const { createStreamIdleWatchdog, resolveIdleTimeoutMs } = require('./agy-idle-watchdog.js');
 const remoteWorkspace = require('./remote-workspace.js');
 
 /** agy normally exits right after stdin closes; force it if it lingers. */
@@ -107,12 +108,42 @@ async function run(agyPath) {
   const daemonTools = createDaemonToolSettler({
     disabled: process.env.AGY_ACP_DISABLE_DAEMON_SETTLE === '1',
   });
+  let sendToAgent = null;
+  let abandonSteeringTurn = null;
+  const idleTimeoutMs = resolveIdleTimeoutMs({
+    onError: (error) => {
+      process.stderr.write(`[agy-acp] Ignoring invalid idle watchdog settings: ${describe(error)}\n`);
+    },
+  });
+  const idleWatchdog = createStreamIdleWatchdog({
+    timeoutMs: idleTimeoutMs,
+    log: (line) => {
+      try { process.stderr.write(line + '\n'); } catch {}
+    },
+    onTimeout: ({ sessionId, promptIds, message }) => {
+      if (finished || stopCode !== null) return;
+      const steeringAbandoned = abandonSteeringTurn?.(sessionId) || [];
+      if (steeringAbandoned.length) idleWatchdog.forgetTimedOutIds(steeringAbandoned);
+      daemonTools.abandonPrompts(sessionId, promptIds);
+      if (sendToAgent) {
+        sendToAgent(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } }) + '\n');
+      }
+      for (const promptId of promptIds) {
+        replyJson({
+          jsonrpc: '2.0',
+          id: promptId,
+          error: { code: -32000, message },
+        });
+      }
+    },
+  });
 
   let child;
   try {
     const acpArgs = skipPermissions ? [...ACP_ARGS, SKIP_PERMISSIONS_ARG] : ACP_ARGS;
     child = spawnAgy(agyPath, acpArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (error) {
+    idleWatchdog.close();
     sessionStart.killAllNow();
     mcpBudget.close();
     exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
@@ -160,6 +191,7 @@ async function run(agyPath) {
     if (finished) return;
     finished = true;
     clearTimeout(forceTimer);
+    idleWatchdog.close();
     sessionStart.killAllNow();
     mcpBudget.close();
     detachSteering?.();
@@ -199,6 +231,7 @@ async function run(agyPath) {
   const stop = (signal) => {
     if (stopCode !== null) return;
     stopCode = 128 + (os.constants.signals[signal] || os.constants.signals.SIGTERM);
+    idleWatchdog.close();
     sessionStart.close();
     mcpBudget.close();
     terminate();
@@ -235,14 +268,20 @@ async function run(agyPath) {
         sessionJobs.delete(pending.sessionId);
       }
     }
-    return daemonTools.transformAgentMessage(message, line);
+    if (idleWatchdog.shouldDropTimedOutMessage(message)) return null;
+    const afterDaemon = daemonTools.transformAgentMessage(message, line);
+    return idleWatchdog.transformAgentMessage(message, afterDaemon);
   });
   output.on('error', () => stop('SIGTERM'));
   output.pipe(process.stdout, { end: false });
 
   function replyJson(message) {
-    if (finished || stopCode !== null) return;
-    output.write(JSON.stringify(message) + '\n');
+    if (finished || stopCode !== null || output.readableEnded || output.destroyed) return;
+    try {
+      output.push(JSON.stringify(message) + '\n');
+    } catch {
+      // ignore
+    }
   }
 
   function reject(id, message) {
@@ -252,7 +291,7 @@ async function run(agyPath) {
   // Cindy -> agy. Rewrites session-open frames (project directories and MCP budgets), starts
   // local SessionStart bootstrap in parallel, and injects bootstrap context ahead of the first prompt.
   let input = process.stdin;
-  if (configPath || !disabledBudget || sessionStart.enabled || daemonTools.enabled) {
+  if (configPath || !disabledBudget || sessionStart.enabled || daemonTools.enabled || idleWatchdog.enabled) {
     const inputStream = new PassThrough();
     input = inputStream;
     input.on('error', () => stop('SIGTERM'));
@@ -277,7 +316,7 @@ async function run(agyPath) {
     };
 
     const writeToAgent = (data) => {
-      if (stdinStopped || finished || stopCode !== null) return;
+      if (stdinStopped || finished || stopCode !== null || inputStream.writableEnded || inputStream.destroyed) return;
       if (!inputStream.write(data) && !process.stdin.isPaused()) {
         process.stdin.pause();
         inputStream.once('drain', () => {
@@ -285,9 +324,11 @@ async function run(agyPath) {
         });
       }
     };
+    sendToAgent = writeToAgent;
 
     const emitPromptWithResult = (request, rawLine, result) => {
       daemonTools.trackClientMessage(request);
+      idleWatchdog.trackClientMessage(request);
       const rewritten = result?.contextText ? injectPromptContext(request, result.contextText) : null;
       writeToAgent(rewritten ? JSON.stringify(rewritten) + '\n' : rawLine);
     };
@@ -307,6 +348,7 @@ async function run(agyPath) {
       const binding = sessionJobs.get(sid);
       if (!binding || binding.consumed) {
         daemonTools.trackClientMessage(request);
+        idleWatchdog.trackClientMessage(request);
         writeToAgent(rawLine);
         return;
       }
@@ -339,11 +381,13 @@ async function run(agyPath) {
       }
       if (request?.method === undefined && request?.id !== undefined) {
         daemonTools.trackClientMessage(request);
+        idleWatchdog.trackClientMessage(request);
         writeToAgent(line);
         return;
       }
       if (request?.method === 'initialize') {
         if (initializeId === undefined) initializeId = request.id;
+        idleWatchdog.trackClientMessage(request);
         writeToAgent(line);
         return;
       }
@@ -380,6 +424,7 @@ async function run(agyPath) {
       }
       if (request?.method === 'session/close' && sid) {
         daemonTools.trackClientMessage(request);
+        idleWatchdog.trackClientMessage(request);
         invalidateSessionOpen(sid, ++nextOpenToken);
         const entry = waitingBySession.get(sid);
         if (entry) {
@@ -410,6 +455,7 @@ async function run(agyPath) {
         return;
       }
       if (!isSessionOpen(request?.method)) {
+        idleWatchdog.trackClientMessage(request);
         writeToAgent(line);
         return;
       }
@@ -450,6 +496,7 @@ async function run(agyPath) {
         }
       }
       daemonTools.trackClientMessage(request);
+      idleWatchdog.trackClientMessage(request);
       writeToAgent(nextParams ? JSON.stringify({ ...request, params: nextParams }) + '\n' : line);
     };
 
@@ -499,6 +546,7 @@ async function run(agyPath) {
         ? ''
         : (pendingParts.length ? pendingParts.join('') : '') + decoder.end();
       clearPending();
+      idleWatchdog.close();
       const hadWaiting = waitingBySession.size > 0;
       for (const entry of waitingBySession.values()) {
         entry.cancelled = true;
@@ -506,18 +554,21 @@ async function run(agyPath) {
       waitingBySession.clear();
       sessionStart.close();
       if (!stdinStopped && !hadWaiting && trailing) writeToAgent(trailing);
-      if (!stdinStopped && !inputStream.destroyed) inputStream.end();
+      stdinStopped = true;
+      if (!inputStream.destroyed && !inputStream.writableEnded) inputStream.end();
     });
     process.stdin.on('error', () => stop('SIGTERM'));
   }
 
-  const { detach: detachSteering, relay: stdoutRelay } = attachSteering(input, output, child, () => stop('SIGTERM'));
+  const { detach: detachSteering, relay: stdoutRelay, abandonTurn } = attachSteering(input, output, child, () => stop('SIGTERM'));
+  abandonSteeringTurn = abandonTurn;
 
   child.on('error', (error) => {
     if (child.pid === undefined) {
       // Never started (missing file, permission denied): there will be no exit event.
       childExited = true;
       finished = true;
+      idleWatchdog.close();
       sessionStart.killAllNow();
       mcpBudget.close();
       exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);

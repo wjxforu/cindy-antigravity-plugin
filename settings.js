@@ -155,6 +155,7 @@
   var renderMaintenance = window.createCliMaintenance(channel, requestDetect, 'recheck');
   var renderProjects = window.createProjectSettings?.(channel, wake);
   var renderPermissions = window.createPermissionSettings?.(channel, wake);
+  var renderIdleWatchdog = window.createIdleWatchdogSettings?.(channel, wake);
   var renderMcpBudget = window.createMcpBudgetSettings?.(channel, wake);
   var snapshot = null;
   var error = null;
@@ -191,6 +192,7 @@
         document.documentElement.lang = locale;
         if (renderProjects) renderProjects(locale);
         if (renderPermissions) renderPermissions(locale);
+        if (renderIdleWatchdog) renderIdleWatchdog(locale);
         if (renderMcpBudget) renderMcpBudget(locale);
         render();
       });

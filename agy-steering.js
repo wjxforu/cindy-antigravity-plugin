@@ -56,12 +56,36 @@ function supportsSteering(agentVersion) {
 function attachSteering(input, output, child, stop) {
   const turns = new Map();
   const requests = new Map();
+  const abandonedRequests = new Set();
   const openingSessions = new Map();
   const mcpSessions = new Map();
   let nextSteerId = 0;
   let initializeId;
   let isAntigravity = false;
   let offered = false;
+
+  function addAbandoned(id) {
+    if (abandonedRequests.has(id)) abandonedRequests.delete(id);
+    else if (abandonedRequests.size >= 256) abandonedRequests.delete(abandonedRequests.values().next().value);
+    abandonedRequests.add(id);
+  }
+
+  function abandonTurn(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) return [];
+    const turn = turns.get(sessionId);
+    if (!turn) return [];
+    turns.delete(sessionId);
+    const ids = new Set();
+    if (turn.originalId !== undefined) ids.add(turn.originalId);
+    for (const [reqId, entry] of requests) {
+      if (entry === turn) {
+        requests.delete(reqId);
+        addAbandoned(reqId);
+        ids.add(reqId);
+      }
+    }
+    return [...ids];
+  }
 
   function normalizeToolMessage(message) {
     const { method, params } = message;
@@ -105,6 +129,11 @@ function attachSteering(input, output, child, stop) {
       if (isObject(message.result) && typeof sessionId === 'string') mcpSessions.set(sessionId, opening);
     }
 
+    if (abandonedRequests.has(message.id)) {
+      abandonedRequests.delete(message.id);
+      return null;
+    }
+
     const turn = requests.get(message.id);
     if (!turn) return line;
     requests.delete(message.id);
@@ -117,6 +146,7 @@ function attachSteering(input, output, child, stop) {
   const toAgent = lineTransform((line) => {
     const message = parse(line);
     if (!message?.method || message.id === undefined) return line;
+    abandonedRequests.delete(message.id);
     const params = message.params;
     if (message.method === 'initialize') initializeId = message.id;
     if (isAntigravity && isSessionOpen(message.method)) {
@@ -154,7 +184,7 @@ function attachSteering(input, output, child, stop) {
   input.pipe(toAgent).pipe(child.stdin);
   child.stdout.pipe(toClient).pipe(output, { end: false });
   // `relay` ends once everything agy wrote has been handed to `output`.
-  return { detach: () => input.unpipe(toAgent), relay: toClient };
+  return { detach: () => input.unpipe(toAgent), relay: toClient, abandonTurn };
 }
 
 module.exports = { attachSteering, lineTransform };
