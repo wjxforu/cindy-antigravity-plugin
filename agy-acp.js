@@ -28,6 +28,7 @@ const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budge
 const { ACP_ARGS, SKIP_PERMISSIONS_ARG, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const { readSkipPermissions } = require('./agy-permissions.js');
 const { createSessionStartRunner, injectPromptContext } = require('./agy-session-start.js');
+const { createDaemonToolSettler } = require('./agy-daemon-tools.js');
 const remoteWorkspace = require('./remote-workspace.js');
 
 /** agy normally exits right after stdin closes; force it if it lingers. */
@@ -103,6 +104,9 @@ async function run(agyPath) {
   }
 
   const sessionStart = createSessionStartRunner({ agyPath });
+  const daemonTools = createDaemonToolSettler({
+    disabled: process.env.AGY_ACP_DISABLE_DAEMON_SETTLE === '1',
+  });
 
   let child;
   try {
@@ -231,7 +235,7 @@ async function run(agyPath) {
         sessionJobs.delete(pending.sessionId);
       }
     }
-    return line;
+    return daemonTools.transformAgentMessage(message, line);
   });
   output.on('error', () => stop('SIGTERM'));
   output.pipe(process.stdout, { end: false });
@@ -248,7 +252,7 @@ async function run(agyPath) {
   // Cindy -> agy. Rewrites session-open frames (project directories and MCP budgets), starts
   // local SessionStart bootstrap in parallel, and injects bootstrap context ahead of the first prompt.
   let input = process.stdin;
-  if (configPath || !disabledBudget || sessionStart.enabled) {
+  if (configPath || !disabledBudget || sessionStart.enabled || daemonTools.enabled) {
     const inputStream = new PassThrough();
     input = inputStream;
     input.on('error', () => stop('SIGTERM'));
@@ -283,6 +287,7 @@ async function run(agyPath) {
     };
 
     const emitPromptWithResult = (request, rawLine, result) => {
+      daemonTools.trackClientMessage(request);
       const rewritten = result?.contextText ? injectPromptContext(request, result.contextText) : null;
       writeToAgent(rewritten ? JSON.stringify(rewritten) + '\n' : rawLine);
     };
@@ -301,6 +306,7 @@ async function run(agyPath) {
     const handleSessionPrompt = (request, rawLine, sid) => {
       const binding = sessionJobs.get(sid);
       if (!binding || binding.consumed) {
+        daemonTools.trackClientMessage(request);
         writeToAgent(rawLine);
         return;
       }
@@ -328,6 +334,11 @@ async function run(agyPath) {
       if (stdinStopped || finished || stopCode !== null) return;
       let request;
       try { request = JSON.parse(line); } catch {
+        writeToAgent(line);
+        return;
+      }
+      if (request?.method === undefined && request?.id !== undefined) {
+        daemonTools.trackClientMessage(request);
         writeToAgent(line);
         return;
       }
@@ -368,6 +379,7 @@ async function run(agyPath) {
         return;
       }
       if (request?.method === 'session/close' && sid) {
+        daemonTools.trackClientMessage(request);
         invalidateSessionOpen(sid, ++nextOpenToken);
         const entry = waitingBySession.get(sid);
         if (entry) {
@@ -437,6 +449,7 @@ async function run(agyPath) {
           if (request.id !== undefined) boundedSet(pendingOpenJobs, request.id, { sessionId: sid, open });
         }
       }
+      daemonTools.trackClientMessage(request);
       writeToAgent(nextParams ? JSON.stringify({ ...request, params: nextParams }) + '\n' : line);
     };
 
