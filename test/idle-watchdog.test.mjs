@@ -361,6 +361,170 @@ describe('createStreamIdleWatchdog state machine', () => {
     assert.equal(trips.length, 1);
   });
 
+  test('pauses watchdog for the rest of a turn after async subagent/workflow/timer delegation, and restores on next turn', () => {
+    const clock = createFakeClock();
+    const trips = [];
+    const wd = createStreamIdleWatchdog({
+      timeoutMs: 180_000,
+      sliceMs: 15_000,
+      suspendGapMs: 15_000,
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      onTimeout: (ev) => trips.push(ev),
+    });
+
+    // Turn 1: invoke_subagent starts and completes without repeating title on update; subagent runs silently for 10 min.
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 10, method: 'session/prompt', params: { sessionId: 's1' } });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-sub-1',
+          title: 'Run invoke_subagent',
+          status: 'in_progress',
+          rawInput: { TypeName: 'research', Role: 'Reviewer', Prompt: 'Review diff' },
+        },
+      },
+    });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-sub-1', status: 'completed' } },
+    });
+    // Main agent emits status text then waits silently for subagent.
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Waiting for subagent...' } } },
+    });
+    clock.advance(600_000);
+    assert.equal(trips.length, 0);
+    sendAgent(wd, { jsonrpc: '2.0', id: 10, result: { stopReason: 'end_turn' } });
+
+    // Turn 2: regular turn without delegation still trips at 180s.
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 11, method: 'session/prompt', params: { sessionId: 's1' } });
+    clock.advance(180_000);
+    assert.equal(trips.length, 1);
+    assert.deepEqual(trips[0].promptIds, [11]);
+
+    // Turn 3: send_message to existing subagent also pauses the turn.
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 12, method: 'session/prompt', params: { sessionId: 's1' } });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 'call-msg-1', title: 'Run send_message', status: 'completed' } },
+    });
+    clock.advance(600_000);
+    assert.equal(trips.length, 1);
+    sendAgent(wd, { jsonrpc: '2.0', id: 12, result: { stopReason: 'end_turn' } });
+
+    // Turn 4: rejected/failed invoke_subagent does NOT disarm watchdog.
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 13, method: 'session/prompt', params: { sessionId: 's1' } });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 's1', update: { sessionUpdate: 'tool_call', toolCallId: 'call-sub-fail', title: 'Run invoke_subagent', status: 'in_progress' } },
+    });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 's1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-sub-fail', status: 'rejected' } },
+    });
+    clock.advance(180_000);
+    assert.equal(trips.length, 2);
+    assert.deepEqual(trips[1].promptIds, [13]);
+
+    // Turn 5: IsDaemon: true schedule does NOT disarm watchdog; non-daemon schedule & run_workflow DO.
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 14, method: 'session/prompt', params: { sessionId: 's1' } });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-cron-daemon',
+          title: 'Run schedule',
+          status: 'completed',
+          rawInput: { CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: 'ping' },
+        },
+      },
+    });
+    clock.advance(180_000);
+    assert.equal(trips.length, 3);
+    assert.deepEqual(trips[2].promptIds, [14]);
+
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 141, method: 'session/prompt', params: { sessionId: 's1' } });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-timer-oneshot',
+          title: 'Run schedule',
+          status: 'completed',
+          rawInput: { DurationSeconds: 300, Prompt: 'wake up' },
+        },
+      },
+    });
+    clock.advance(600_000);
+    assert.equal(trips.length, 3);
+    sendAgent(wd, { jsonrpc: '2.0', id: 141, result: { stopReason: 'end_turn' } });
+
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 142, method: 'session/prompt', params: { sessionId: 's1' } });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'call-wf-1',
+          title: 'Run run_workflow',
+          status: 'completed',
+        },
+      },
+    });
+    clock.advance(600_000);
+    assert.equal(trips.length, 3);
+    sendAgent(wd, { jsonrpc: '2.0', id: 142, result: { stopReason: 'end_turn' } });
+
+    // Turn 6: observed UUID-prefixed subagent toolCallId disarms even without seeing invoke_subagent in this turn.
+    wd.trackClientMessage({ jsonrpc: '2.0', id: 15, method: 'session/prompt', params: { sessionId: 's1' } });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'c12558d6-a269-45f7-a404-4974f0d4d004:call_1',
+          status: 'in_progress',
+        },
+      },
+    });
+    sendAgent(wd, {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 's1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'c12558d6-a269-45f7-a404-4974f0d4d004:call_1',
+          status: 'completed',
+        },
+      },
+    });
+    clock.advance(600_000);
+    assert.equal(trips.length, 3);
+  });
+
   test('disarms cleanly when client cancels or closes session', () => {
     const clock = createFakeClock();
     const trips = [];
@@ -536,11 +700,11 @@ process.stdin.on('end', () => {
     b.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: root, mcpServers: [] } });
     await b.waitForMsg((m) => m.id === 1);
 
-    // 1. Stall mid-thinking -> trips and sends session/cancel + error to Cindy.
+    // 1. Stall mid-thinking -> trips and sends session/cancel + non-auth JSON-RPC error (-32603) to Cindy.
     b.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'sess-idle', prompt: [{ type: 'text', text: 'stall-mid-thinking' }] } });
     const err1 = await b.waitForMsg((m) => m.id === 2);
     assert.ok(err1.error, 'expected JSON-RPC error on idle timeout');
-    assert.equal(err1.error.code, -32000);
+    assert.equal(err1.error.code, -32603);
 
     // 2. Stall while daemon keeps emitting logs -> still trips.
     b.send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'sess-idle', prompt: [{ type: 'text', text: 'stall-with-daemon-logs' }] } });
@@ -612,7 +776,7 @@ process.stdin.on('end', () => {
     const steerHangAck = await b.waitForMsg((m) => m.id === 'steer-hang-req');
     assert.equal(steerHangAck.result?.outcome, 'injected');
     const errSteerHang = await b.waitForMsg((m) => m.id === 4 && m.error);
-    assert.equal(errSteerHang.error.code, -32000);
+    assert.equal(errSteerHang.error.code, -32603);
     // Reusing id 4 on a follow-up request recovers cleanly.
     b.send({ jsonrpc: '2.0', id: 4, method: 'session/prompt', params: { sessionId: 'sess-idle', prompt: [{ type: 'text', text: 'continue' }] } });
     const okSteerReuse = await b.waitForMsg((m) => m.id === 4 && m.result?.stopReason === 'end_turn');

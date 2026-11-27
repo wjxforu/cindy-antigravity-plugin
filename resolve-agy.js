@@ -40,11 +40,12 @@ for (const arg of CONSTANT_ARGS) {
  * double quotes with inner quotes as \" (the target's C runtime turns it back into the constant).
  */
 function cmdArg(arg) {
-  return SAFE_ARG.test(arg) ? arg : '"' + arg.replace(/"/g, '\\"') + '"';
+  // The allowlisted constants contain no backslashes or control characters. JSON string
+  // quoting generates exactly the enclosing quotes and escaped inner quotes they require.
+  return SAFE_ARG.test(arg) ? arg : JSON.stringify(arg);
 }
 /** How Cindy starts agy: session settings (no paid credits), ACP mode, no telemetry. */
 const ACP_ARGS = Object.freeze(['--settings', SESSION_SETTINGS, 'acp', '--disable-telemetry']);
-const SKIP_PERMISSIONS_ARG = '--dangerously-skip-permissions';
 const WINDOWS_EXTENSIONS = ['.exe', '.cmd', '.bat'];
 const MAX_NVM_VERSIONS = 16;
 const MAX_CONFIG_BYTES = 16 * 1024;
@@ -435,6 +436,13 @@ function spawnAgy(agyPath, args, options) {
     const constant = typeof arg === 'string' && (SAFE_ARG.test(arg) || CONSTANT_ARGS.has(arg));
     if (!constant) throw new Error('Refusing to pass a non-constant argument to agy');
   }
+  // Created by the relay in a private temp directory. Keep the task's original working directory.
+  const logFile = options?.logFile;
+  if (logFile !== undefined) {
+    if (!ctx.p.isAbsolute(logFile) || /[\x00-\x1f\x7f]/.test(logFile) ||
+        (ctx.win && /["%!^&|<>]/.test(logFile))) throw new Error('Invalid private agy log path');
+    args = ['--log-file', logFile, ...args];
+  }
   const shellShim = ctx.win && /\.(?:cmd|bat)$/i.test(agyPath);
   const base = {
     env: childEnv(agyPath, options),
@@ -450,7 +458,7 @@ function spawnAgy(agyPath, args, options) {
       throw error;
     }
     const shell = windowsSystemExe(ctx.env, 'cmd.exe') || true;
-    return spawn(['"' + agyPath + '"', ...args.map(cmdArg)].join(' '), { ...base, shell });
+    return spawn(['"' + agyPath + '"', ...args.map((arg) => arg === logFile ? '"' + logFile + '"' : cmdArg(arg))].join(' '), { ...base, shell });
   }
   return spawn(agyPath, args, base);
 }
@@ -618,7 +626,6 @@ async function detectAgy(options) {
 
 module.exports = {
   ACP_ARGS,
-  SKIP_PERMISSIONS_ARG,
   INSTALL_PAGE,
   MESSAGES,
   SESSION_SETTINGS,

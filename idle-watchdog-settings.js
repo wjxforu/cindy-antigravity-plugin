@@ -6,7 +6,7 @@ window.createIdleWatchdogSettings = function (channel, wake) {
   var strings = {
     en: {
       title: 'Stream idle timeout (anti-hang circuit breaker)',
-      help: 'Interrupts a stalled turn when Antigravity emits no text, thinking, subagent, or tool updates for the chosen duration, instead of waiting for agy’s hardcoded 10-minute idle timeout. Pauses while regular tools or approval prompts are active, ignores background daemons (IsDaemon: true), and adjusts for system sleep.',
+      help: 'Interrupts a stalled turn when Antigravity emits no text, thinking, or tool updates for the chosen duration, instead of waiting for agy’s hardcoded 10-minute idle timeout. Pauses while regular tools or approval prompts are active, steps aside for turns with background subagents/workflows, ignores background daemons (IsDaemon: true), and adjusts for system sleep.',
       'select-label': 'Interrupt stalled turn after',
       warning: 'Note: completed tool results are kept—send “continue” to resume; however, cancelling an agy turn also stops background tasks or subagents running in the same session. Applies to new local Antigravity sessions.',
       options: {
@@ -32,7 +32,7 @@ window.createIdleWatchdogSettings = function (channel, wake) {
     },
     'zh-CN': {
       title: '流空闲熔断（防 10 分钟假死）',
-      help: '当模型回合内连续无任何正文、思考增量、子代理或工具进展达到阈值时自动中断并报错，避免死等 agy 写死的 10 分钟空闲超时。普通工具执行、权限审批与合盖休眠期间自动停表；常驻后台服务（如 pnpm dev）会自动略过。',
+      help: '当模型回合内连续无任何正文、思考增量或工具进展达到阈值时自动中断并报错，避免死等 agy 写死的 10 分钟空闲超时。普通工具执行、权限审批与合盖休眠期间自动停表；本回合派发子代理/异步工作流时自动让位避免误杀；常驻后台服务（如 pnpm dev）会自动略过。',
       'select-label': '连续静默超过以下时间后中断当前回合',
       warning: '注意：触发中断后保留已完成的工具结果，发「继续」即可续跑；但取消操作会一并停掉同会话正在运行的后台服务或子代理。仅对新开的本机 Antigravity 会话生效。',
       options: {

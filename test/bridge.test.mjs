@@ -111,11 +111,8 @@ if (JSON.stringify(args) === REMOTE_ARGS) {
   return;
 }
 // The arguments Cindy's entry must use: session settings (no paid credits), ACP, no telemetry.
-const SKIP_ARG = '--dangerously-skip-permissions';
-const expectedAcpArgs = process.env.FAKE_AGY_ALLOW_SKIP_PERMISSIONS === '1' && args.at(-1) === SKIP_ARG
-  ? ${JSON.stringify(JSON.stringify([...EXPECTED_ACP_ARGS, '--dangerously-skip-permissions']))}
-  : ${JSON.stringify(JSON.stringify(EXPECTED_ACP_ARGS))};
-if (JSON.stringify(args) !== expectedAcpArgs) {
+if (args[0] === '--log-file' && require('node:path').isAbsolute(args[1]) && require('node:path').basename(args[1]) === 'session.log') args.splice(0, 2);
+if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(EXPECTED_ACP_ARGS))}) {
   process.stderr.write('fake-agy: unexpected arguments ' + JSON.stringify(args) + '\\n');
   process.exit(2);
 }
@@ -681,8 +678,8 @@ describe('agy-acp plugin', { concurrency: 8, timeout: 20_000 }, () => {
     assert.deepEqual(launch.args.slice(-2), ['--agent', 'cindy-remote']);
     assert.deepEqual(launch.files, ['.agents'], 'agy runs in a directory holding only the agent definition');
     assert.ok(!samePath(launch.cwd, os.tmpdir()), 'not the shared temp folder');
-    // One harmless tool of agy's own; the servers by name only. Their address and the task token stay in session/new.
-    assert.match(launch.definition, /^tools:\n  - search_web\nmcpServers:\n  - name: cindy_exec\n  - name: cindy\n---$/m);
+    // Harmless tools of agy's own; the servers by name only. Their address and the task token stay in session/new.
+    assert.match(launch.definition, /^tools:\n  - search_web\n  - ask_question\n  - update_steps\nmcpServers:\n  - name: cindy_exec\n  - name: cindy\n---$/m);
     assert.doesNotMatch(launch.definition, /task-secret|127\.0\.0\.1/);
     assert.deepEqual(launch.session, { cwd: '/shadow/p', mcpServers: [server('cindy_exec'), server('cindy')] });
 
@@ -2792,7 +2789,7 @@ async function createSettingsUiHarness(t) {
         request: async (request) => {
           mainNodeCalls.push(JSON.parse(JSON.stringify(request)));
           if (request.method === 'detect') return { ok: true, result: { available: false, reason: 'not-installed', message: 'm', messages: { 'zh-CN': 'm', en: 'm' } } };
-          if (request.method === 'mcpBudgetSettings' || request.method === 'permissionSettings') {
+          if (request.method === 'mcpBudgetSettings') {
             const res = await worker.call({ jsonrpc: '2.0', id: 90 + mainNodeCalls.length, method: request.method, params: request.params });
             return { ok: true, result: res.result };
           }
@@ -3569,178 +3566,6 @@ describe('Antigravity MCP budget proxy', () => {
   });
 });
 
-describe('Antigravity permission skip toggle', () => {
-  test('agy-permissions persists independently, enforces booleans, and fails closed on corruption', async (t) => {
-    const fixture = makeFixture(t);
-    const prevHome = process.env.HOME;
-    const prevUserProfile = process.env.USERPROFILE;
-    process.env.HOME = fixture.env.HOME;
-    process.env.USERPROFILE = fixture.env.HOME;
-    t.after(() => {
-      if (prevHome === undefined) delete process.env.HOME;
-      else process.env.HOME = prevHome;
-      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
-      else process.env.USERPROFILE = prevUserProfile;
-    });
-
-    const settingsDir = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
-    fs.mkdirSync(settingsDir, { recursive: true });
-    const projectSettingsFile = path.join(settingsDir, 'settings.json');
-    const budgetFile = path.join(settingsDir, 'mcp-budget.json');
-    fs.writeFileSync(projectSettingsFile, JSON.stringify({ configPath: '.antigravity/refine-os.local.json' }));
-    fs.writeFileSync(budgetFile, JSON.stringify({ disabledServers: ['cindy_orca'], hideRareCindyTools: true }));
-
-    const { readSkipPermissions, permissionSettings, SKIP_PERMISSIONS_ARG } = await import(`../agy-permissions.js?t=${Date.now()}`);
-    assert.equal(SKIP_PERMISSIONS_ARG, '--dangerously-skip-permissions');
-    assert.equal(readSkipPermissions(), false);
-    assert.deepEqual(permissionSettings({ action: 'list' }), { skipPermissions: false });
-    assert.deepEqual(permissionSettings({ action: 'reset' }), { skipPermissions: false, changed: false });
-
-    assert.throws(() => permissionSettings({ action: 'save', skipPermissions: 'yes' }), /boolean/);
-    assert.deepEqual(permissionSettings({ action: 'save', skipPermissions: false }), { skipPermissions: false, changed: false });
-    assert.deepEqual(permissionSettings({ action: 'save', skipPermissions: true }), { skipPermissions: true, changed: true });
-    assert.deepEqual(permissionSettings({ action: 'save', skipPermissions: true }), { skipPermissions: true, changed: false });
-    assert.equal(readSkipPermissions(), true);
-
-    assert.deepEqual(JSON.parse(fs.readFileSync(projectSettingsFile, 'utf8')), { configPath: '.antigravity/refine-os.local.json' });
-    assert.deepEqual(JSON.parse(fs.readFileSync(budgetFile, 'utf8')), { disabledServers: ['cindy_orca'], hideRareCindyTools: true });
-
-    fs.writeFileSync(path.join(settingsDir, 'permissions.json'), '{bad json');
-    assert.equal(readSkipPermissions({ fallback: true }), false);
-    assert.throws(() => readSkipPermissions());
-    assert.throws(() => permissionSettings({ action: 'list' }));
-
-    assert.deepEqual(permissionSettings({ action: 'reset' }), { skipPermissions: false, changed: true });
-    assert.equal(fs.existsSync(path.join(settingsDir, 'permissions.json')), false);
-  });
-
-  test('agy-acp passes --dangerously-skip-permissions only for enabled local sessions and never in remote-workspace mode', async (t) => {
-    const queryArgs = async (fixture) => {
-      const bridge = startBridge(fixture.env);
-      t.after(() => bridge.child.kill());
-      bridge.child.stdin.write(INITIALIZE);
-      await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'init');
-      bridge.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: fixture.dir, mcpServers: [] } }) + '\n');
-      await waitFor(() => bridge.stdout.text().includes('"id":2'), 8_000, 'session/new');
-      const reply = bridge.stdout.text().trim().split('\n').map(JSON.parse).find((m) => m.id === 2);
-      bridge.child.stdin.end();
-      const closed = await bridge.closed;
-      return { args: reply.result.args, code: closed.code, stderr: bridge.stderr.text() };
-    };
-
-    // 1. Disabled by default.
-    {
-      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ALLOW_SKIP_PERMISSIONS: '1', FAKE_AGY_ECHO_ARGS: '1' } });
-      const res = await queryArgs(fixture);
-      assert.equal(res.code, 0);
-      assert.deepEqual(res.args, EXPECTED_ACP_ARGS);
-    }
-
-    // 2. Enabled locally -> appends --dangerously-skip-permissions.
-    {
-      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ALLOW_SKIP_PERMISSIONS: '1', FAKE_AGY_ECHO_ARGS: '1' } });
-      const dir = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'permissions.json'), JSON.stringify({ skipPermissions: true }));
-      const res = await queryArgs(fixture);
-      assert.equal(res.code, 0);
-      assert.deepEqual(res.args, [...EXPECTED_ACP_ARGS, '--dangerously-skip-permissions']);
-
-      // 3. Even with skipPermissions=true on disk, remote-workspace mode NEVER passes the skip flag.
-      const launchFile = path.join(os.tmpdir(), `agy-acp-remote-perm-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
-      t.after(() => fs.rmSync(launchFile, { force: true }));
-      const remoteFixture = makeFixture(t, { extraEnv: { FAKE_AGY_VERSION: '1.5.13', FAKE_AGY_LAUNCHFILE: launchFile } });
-      fs.mkdirSync(path.join(remoteFixture.env.HOME, '.config', 'cindy-antigravity'), { recursive: true });
-      fs.writeFileSync(path.join(remoteFixture.env.HOME, '.config', 'cindy-antigravity', 'permissions.json'), JSON.stringify({ skipPermissions: true }));
-      const remoteBridge = startBridge(remoteFixture.env, ['--cindy-remote-workspace']);
-      t.after(() => remoteBridge.child.kill());
-      remoteBridge.child.stdin.write(INITIALIZE);
-      await waitFor(() => remoteBridge.stdout.text().includes('"id":0'), 8_000, 'remote init');
-      remoteBridge.child.stdin.write(JSON.stringify({
-        jsonrpc: '2.0',
-        id: 3,
-        method: 'session/new',
-        params: { cwd: remoteFixture.dir, mcpServers: [{ type: 'http', name: 'cindy_exec', url: 'http://127.0.0.1:9999/exec', headers: [] }] },
-      }) + '\n');
-      await waitFor(() => remoteBridge.stdout.text().includes('"id":3'), 8_000, 'remote session/new');
-      const launch = JSON.parse(fs.readFileSync(launchFile, 'utf8'));
-      assert.equal(launch.args.includes('--dangerously-skip-permissions'), false);
-      remoteBridge.child.stdin.end();
-      assert.equal((await remoteBridge.closed).code, 0);
-    }
-
-    // 4. Corrupted permissions.json -> fail-closed (no skip flag) + stderr diagnostic.
-    {
-      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ALLOW_SKIP_PERMISSIONS: '1', FAKE_AGY_ECHO_ARGS: '1' } });
-      const dir = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'permissions.json'), JSON.stringify({ skipPermissions: 'yes' }));
-      const res = await queryArgs(fixture);
-      assert.equal(res.code, 0);
-      assert.deepEqual(res.args, EXPECTED_ACP_ARGS);
-      assert.match(res.stderr, /Ignoring invalid permission settings/);
-    }
-  });
-
-  test('worker.js, main.js and permission-settings UI toggle, roll back on error, reset corrupted files, and sync across windows', async (t) => {
-    const { fixture, worker, mainNodeCalls, openWindow } = await createSettingsUiHarness(t);
-    const settingsDir = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
-    fs.mkdirSync(settingsDir, { recursive: true });
-    fs.writeFileSync(path.join(settingsDir, 'permissions.json'), '{bad json');
-
-    const opts = { script: 'permission-settings.js', factory: 'createPermissionSettings' };
-    const winA = openWindow('zh-CN', async () => 'on', opts);
-    await waitFor(() => winA.getEl('permission-settings-status').dataset.tone === 'error', 4_000, 'corrupted permission error shown');
-    assert.equal(winA.getEl('permission-settings-row').hidden, true);
-    assert.equal(winA.getEl('permission-settings-reset').hidden, false);
-    assert.equal(winA.getEl('permission-settings-retry').hidden, false);
-    assert.equal(winA.getEl('permission-settings-actions').hidden, false);
-
-    // One-click reset repairs corrupted permissions.json.
-    winA.getEl('permission-settings-reset').listeners.click();
-    await waitFor(() => winA.getEl('permission-settings-row').hidden === false && winA.getEl('permission-settings-status').textContent.includes('已恢复默认'), 4_000, 'permission reset confirmed');
-    assert.equal(winA.getEl('permission-settings-skip').checked, false);
-    assert.equal(winA.getEl('permission-settings-actions').hidden, true);
-
-    const winB = openWindow('zh-CN', async () => 'on', opts);
-    let releaseWake;
-    const winC = openWindow('zh-CN', () => new Promise((resolve) => { releaseWake = () => resolve('on'); }), opts);
-    await waitFor(() => winB.getEl('permission-settings-row').hidden === false, 4_000, 'winB permission loaded');
-    await waitFor(() => typeof releaseWake === 'function', 4_000, 'winC pending on wake');
-
-    // Toggle on in winA -> winB syncs, pending winC ignores broadcast until its own load resolves.
-    const skipA = winA.getEl('permission-settings-skip');
-    skipA.checked = true;
-    skipA.listeners.change();
-    await waitFor(() => winA.getEl('permission-settings-status').textContent.includes('已开启'), 4_000, 'winA enabled');
-    await waitFor(() => winB.getEl('permission-settings-status').textContent.includes('已同步其他窗口的修改'), 4_000, 'winB synced');
-    assert.equal(winB.getEl('permission-settings-skip').checked, true);
-    assert.equal(winC.getEl('permission-settings-row').hidden, true);
-
-    releaseWake();
-    await waitFor(() => winC.getEl('permission-settings-row').hidden === false, 4_000, 'winC finished initial load');
-    assert.equal(winC.getEl('permission-settings-skip').checked, true);
-
-    // Save failure (background wake off) must roll checkbox back to last saved state.
-    let wakeState = 'on';
-    const winFail = openWindow('zh-CN', async () => wakeState, opts);
-    await waitFor(() => winFail.getEl('permission-settings-row').hidden === false, 4_000, 'winFail loaded');
-    assert.equal(winFail.getEl('permission-settings-skip').checked, true);
-    wakeState = 'off';
-    const skipFail = winFail.getEl('permission-settings-skip');
-    skipFail.checked = false;
-    skipFail.listeners.change();
-    await waitFor(() => winFail.getEl('permission-settings-status').textContent.includes('插件后台没有响应'), 4_000, 'winFail error shown');
-    assert.equal(winFail.getEl('permission-settings-skip').checked, true);
-    assert.equal(winFail.getEl('permission-settings-reset').hidden, true);
-    assert.equal(winFail.getEl('permission-settings-retry').hidden, true);
-    assert.equal(winFail.getEl('permission-settings-row').hidden, false);
-
-    assert.ok(mainNodeCalls.some((c) => c.method === 'permissionSettings' && c.params.action === 'save'));
-    assert.ok(mainNodeCalls.some((c) => c.method === 'permissionSettings' && c.params.action === 'reset'));
-  });
-});
-
 describe('SessionStart worktree bootstrap hook', { skip: isWin, timeout: 30_000 }, () => {
   const DEFAULT_CODEX_SESSION_START = '/Users/Shared/refine-os/skills/worktree-ready-setup/scripts/codex-session-start.sh';
 
@@ -4294,7 +4119,7 @@ printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=CLOSE-UNUSED\\n'
       const steerErr = await waitReply(5, 'queued steering rejected on close');
       const closedReply = await waitReply(3, 'session/close forwarded immediately');
       assert.deepEqual(cancelled.result, { stopReason: 'cancelled' });
-      assert.equal(modeErr.error.code, -32000);
+      assert.equal(modeErr.error.code, -32603);
       assert.match(modeErr.error.message, /Session closed/);
       assert.deepEqual(steerErr.result, { outcome: 'promptRequired', reason: 'noRunningTurn' });
       assert.deepEqual(closedReply.result, { closed: 's-close' });

@@ -22,11 +22,12 @@
 const os = require('node:os');
 const { PassThrough } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
+const { createVerification } = require('./agy-verification.js');
 const { attachSteering, lineTransform } = require('./agy-steering.js');
+const { accountErrorRelay } = require('./agy-account-errors.js');
 const { isSessionOpen } = require('./agy-mcp.js');
 const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budget.js');
-const { ACP_ARGS, SKIP_PERMISSIONS_ARG, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
-const { readSkipPermissions } = require('./agy-permissions.js');
+const { ACP_ARGS, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const { createSessionStartRunner, injectPromptContext } = require('./agy-session-start.js');
 const { createDaemonToolSettler } = require('./agy-daemon-tools.js');
 const { createStreamIdleWatchdog, resolveIdleTimeoutMs } = require('./agy-idle-watchdog.js');
@@ -97,13 +98,6 @@ async function run(agyPath) {
   });
   await mcpBudget.start();
 
-  let skipPermissions = false;
-  try {
-    skipPermissions = readSkipPermissions();
-  } catch (error) {
-    process.stderr.write(`[agy-acp] Ignoring invalid permission settings: ${describe(error)}\n`);
-  }
-
   const sessionStart = createSessionStartRunner({ agyPath });
   const daemonTools = createDaemonToolSettler({
     disabled: process.env.AGY_ACP_DISABLE_DAEMON_SETTLE === '1',
@@ -122,7 +116,7 @@ async function run(agyPath) {
     },
     onTimeout: ({ sessionId, promptIds, message }) => {
       if (finished || stopCode !== null) return;
-      const steeringAbandoned = abandonSteeringTurn?.(sessionId) || [];
+      const steeringAbandoned = abandonSteeringTurn?.(sessionId, promptIds) || [];
       if (steeringAbandoned.length) idleWatchdog.forgetTimedOutIds(steeringAbandoned);
       daemonTools.abandonPrompts(sessionId, promptIds);
       if (sendToAgent) {
@@ -132,17 +126,18 @@ async function run(agyPath) {
         replyJson({
           jsonrpc: '2.0',
           id: promptId,
-          error: { code: -32000, message },
+          error: { code: -32603, message },
         });
       }
     },
   });
 
+  const verification = createVerification(agyPath);
   let child;
   try {
-    const acpArgs = skipPermissions ? [...ACP_ARGS, SKIP_PERMISSIONS_ARG] : ACP_ARGS;
-    child = spawnAgy(agyPath, acpArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawnAgy(agyPath, ACP_ARGS, { logFile: verification?.taskLog, stdio: ['pipe', 'pipe', 'pipe'] });
   } catch (error) {
+    verification?.dispose();
     idleWatchdog.close();
     sessionStart.killAllNow();
     mcpBudget.close();
@@ -191,6 +186,7 @@ async function run(agyPath) {
     if (finished) return;
     finished = true;
     clearTimeout(forceTimer);
+    verification?.cancel?.();
     idleWatchdog.close();
     sessionStart.killAllNow();
     mcpBudget.close();
@@ -235,6 +231,7 @@ async function run(agyPath) {
     sessionStart.close();
     mcpBudget.close();
     terminate();
+    verification?.cancel?.();
     setTimeout(() => finish(stopCode), SIGNAL_GRACE_MS + 300).unref();
   };
 
@@ -439,7 +436,7 @@ async function run(agyPath) {
             } else if (qReq?.method === 'session/prompt' && qReq.id !== undefined) {
               replyJson({ jsonrpc: '2.0', id: qReq.id, result: { stopReason: 'cancelled' } });
             } else if (qReq && qReq.id !== undefined) {
-              replyJson({ jsonrpc: '2.0', id: qReq.id, error: { code: -32000, message: 'Session closed' } });
+              replyJson({ jsonrpc: '2.0', id: qReq.id, error: { code: -32603, message: 'Session closed' } });
             }
           }
         }
@@ -560,7 +557,14 @@ async function run(agyPath) {
     process.stdin.on('error', () => stop('SIGTERM'));
   }
 
-  const { detach: detachSteering, relay: stdoutRelay, abandonTurn } = attachSteering(input, output, child, () => stop('SIGTERM'));
+  const { detach: detachSteering, relay: stdoutRelay, abandonTurn } = attachSteering(
+    input,
+    output,
+    child,
+    () => stop('SIGTERM'),
+    accountErrorRelay(),
+    verification,
+  );
   abandonSteeringTurn = abandonTurn;
 
   child.on('error', (error) => {
@@ -568,6 +572,7 @@ async function run(agyPath) {
       // Never started (missing file, permission denied): there will be no exit event.
       childExited = true;
       finished = true;
+      verification?.dispose();
       idleWatchdog.close();
       sessionStart.killAllNow();
       mcpBudget.close();
@@ -621,6 +626,7 @@ async function run(agyPath) {
   process.on('exit', () => {
     sessionStart.killAllNow();
     if (!childExited) killTree(child, 'SIGKILL');
+    verification?.dispose();
   });
 }
 
@@ -661,6 +667,7 @@ async function runRemoteWorkspace() {
   }
   remoteWorkspace.startRemoteWorkspace(found.path, {
     acpArgs: ACP_ARGS,
+    agyVersion: found.version,
     guest: remoteWorkspace.isGuestWorkspaceLaunch(process.argv),
     spawnAgy,
     killTree,

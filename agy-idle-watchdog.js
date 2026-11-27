@@ -21,6 +21,23 @@ const MAX_TIMED_OUT_PROMPTS = 256;
 
 const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'rejected']);
 const ACTIVE_STREAM_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk', 'plan']);
+// Tools that return immediately while background subagents/workflows/timers keep the turn alive without ACP events.
+const ASYNC_DELEGATION_TOOLS = new Set(['invoke_subagent', 'send_message', 'run_workflow', 'schedule']);
+const SUBAGENT_TOOL_CALL_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:/i;
+
+function isAsyncDelegationToolPayload(payload) {
+  if (!isObject(payload) || isDaemonToolPayload(payload)) return false;
+  if (typeof payload.name === 'string' && payload.name.trim()) {
+    return ASYNC_DELEGATION_TOOLS.has(payload.name.trim().toLowerCase());
+  }
+  if (typeof payload.title !== 'string') return false;
+  const normalized = payload.title.trim().replace(/^run\s+/i, '').toLowerCase();
+  return ASYNC_DELEGATION_TOOLS.has(normalized);
+}
+
+function isSubagentToolCallId(toolCallId) {
+  return typeof toolCallId === 'string' && SUBAGENT_TOOL_CALL_ID_RE.test(toolCallId);
+}
 
 function boundedSet(map, key, value, max) {
   if (map.has(key)) map.delete(key);
@@ -186,6 +203,8 @@ function createStreamIdleWatchdog({
         activePromptIds: new Set(),
         openTools: new Set(),
         daemonToolIds: new Set(),
+        pendingAsyncDelegationToolIds: new Set(),
+        hasAsyncDelegation: false,
         pendingPermissions: new Set(),
         timer: null,
         remainingMs: 0,
@@ -205,6 +224,8 @@ function createStreamIdleWatchdog({
     }
     state.activePromptIds.clear();
     state.openTools.clear();
+    state.pendingAsyncDelegationToolIds.clear();
+    state.hasAsyncDelegation = false;
     for (const permId of state.pendingPermissions) {
       pendingPermissions.delete(permId);
     }
@@ -230,6 +251,7 @@ function createStreamIdleWatchdog({
     && !closed
     && !!state
     && state.activePromptIds.size > 0
+    && !state.hasAsyncDelegation
     && state.openTools.size === 0
     && state.pendingPermissions.size === 0
   );
@@ -328,6 +350,7 @@ function createStreamIdleWatchdog({
     if (!approved && perm.toolCallId) {
       state.openTools.delete(perm.toolCallId);
       state.daemonToolIds.delete(perm.toolCallId);
+      state.pendingAsyncDelegationToolIds.delete(perm.toolCallId);
     }
     if (shouldRun(state)) arm(perm.sessionId, state);
   };
@@ -373,6 +396,13 @@ function createStreamIdleWatchdog({
     if (toolCallId && isDaemonToolPayload(payload)) {
       boundedAdd(state.daemonToolIds, toolCallId, MAX_DAEMON_IDS);
       state.openTools.delete(toolCallId);
+      state.pendingAsyncDelegationToolIds.delete(toolCallId);
+    } else if (toolCallId) {
+      if (isSubagentToolCallId(toolCallId)) {
+        state.hasAsyncDelegation = true;
+      } else if (isAsyncDelegationToolPayload(payload)) {
+        state.pendingAsyncDelegationToolIds.add(toolCallId);
+      }
     }
 
     if (message.id !== undefined) {
@@ -412,26 +442,51 @@ function createStreamIdleWatchdog({
     const explicitDaemon = isDaemonToolPayload(payload);
     const knownDaemon = state.daemonToolIds.has(toolCallId);
     if (explicitDaemon || knownDaemon) {
-      state.openTools.delete(toolCallId);
+      const wasOpen = state.openTools.delete(toolCallId);
+      state.pendingAsyncDelegationToolIds.delete(toolCallId);
       if (isTerminal) {
         state.daemonToolIds.delete(toolCallId);
+        if ((!knownDaemon || wasOpen) && shouldRun(state)) arm(sessionId, state);
       } else {
         boundedAdd(state.daemonToolIds, toolCallId, MAX_DAEMON_IDS);
-        // Only the initial daemon launch proves the model just emitted a tool call;
+        // Only the initial daemon launch (or a placeholder promoted to daemon) proves the model just emitted a tool call;
         // subsequent background log/status updates must not keep a stalled turn alive.
-        if (!knownDaemon && shouldRun(state)) arm(sessionId, state);
+        if ((!knownDaemon || wasOpen) && shouldRun(state)) arm(sessionId, state);
       }
       return;
     }
 
     if (state.activePromptIds.size === 0) return;
 
-    if (isTerminal) {
+    // Native update_steps is an in-memory UI checklist update whose follow-up frames may be
+    // replaced with `plan` or dropped upstream; never let a placeholder frame pin openTools.
+    if (typeof payload?.name === 'string' && payload.name.trim().toLowerCase() === 'update_steps') {
       state.openTools.delete(toolCallId);
       if (shouldRun(state)) arm(sessionId, state);
       return;
     }
 
+    if (isSubagentToolCallId(toolCallId)) {
+      state.hasAsyncDelegation = true;
+    }
+
+    const isAsyncDelegation = state.pendingAsyncDelegationToolIds.has(toolCallId)
+      || isAsyncDelegationToolPayload(payload);
+
+    if (isTerminal) {
+      state.openTools.delete(toolCallId);
+      state.pendingAsyncDelegationToolIds.delete(toolCallId);
+      if (status === 'completed' && isAsyncDelegation) {
+        state.hasAsyncDelegation = true;
+      }
+      if (shouldRun(state)) arm(sessionId, state);
+      else disarm(state);
+      return;
+    }
+
+    if (isAsyncDelegation) {
+      state.pendingAsyncDelegationToolIds.add(toolCallId);
+    }
     state.openTools.add(toolCallId);
     disarm(state);
   };
@@ -527,6 +582,8 @@ module.exports = {
   MAX_TIMEOUT_SECONDS,
   DEFAULT_SLICE_MS,
   DEFAULT_SUSPEND_GAP_MS,
+  isAsyncDelegationToolPayload,
+  isSubagentToolCallId,
   idleWatchdogSettingsPath,
   readIdleWatchdogTimeoutSeconds,
   idleWatchdogSettings,

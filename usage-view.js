@@ -11,7 +11,7 @@
   const check = () => channel.postMessage({ type: 'harness-usage-request' });
 
   function render() {
-    const locale = document.documentElement.lang || navigator.language;
+    const locale = document.documentElement.lang || 'en';
     const zh = /^zh/i.test(locale);
     title.textContent = zh ? '账号用量' : 'Account usage';
     rows.replaceChildren();

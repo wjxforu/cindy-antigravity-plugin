@@ -68,11 +68,7 @@
     border: 1px solid var(--border-default, GrayText); background: transparent; color: inherit; font: inherit;
   }
   #project-settings-status { overflow-wrap: anywhere; }
-  .permission-settings h2 { margin: 0; font: inherit; font-weight: 600; }
-  .permission-toggle { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0 0; cursor: pointer; }
-  .permission-toggle input { margin: 2px 0 0; flex: none; }
   .permission-warning { color: var(--warning-fg, #b54708); }
-  #permission-settings-status { overflow-wrap: anywhere; }
   .idle-watchdog h2 { margin: 0; font: inherit; font-weight: 600; }
   .idle-watchdog-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 12px 0 0; }
   .idle-watchdog-row select {
@@ -230,21 +226,6 @@
     <p class="note" id="project-settings-status" role="status" aria-live="polite" hidden></p>
   </section>
 
-  <section class="account permission-settings" aria-labelledby="permission-settings-title">
-    <h2 id="permission-settings-title"></h2>
-    <p class="account-help" id="permission-settings-help"></p>
-    <label class="permission-toggle" id="permission-settings-row" hidden>
-      <input id="permission-settings-skip" type="checkbox" disabled>
-      <span id="permission-settings-skip-label"></span>
-    </label>
-    <p class="account-help permission-warning" id="permission-settings-warning"></p>
-    <div class="actions" id="permission-settings-actions" hidden>
-      <button id="permission-settings-reset" type="button" hidden></button>
-      <button id="permission-settings-retry" type="button" hidden></button>
-    </div>
-    <p class="note" id="permission-settings-status" role="status" aria-live="polite" hidden></p>
-  </section>
-
   <section class="account idle-watchdog" aria-labelledby="idle-watchdog-title">
     <h2 id="idle-watchdog-title"></h2>
     <p class="account-help" id="idle-watchdog-help"></p>
@@ -286,7 +267,6 @@
   <script src="usage-view.js"></script>
   <script src="cli-settings.js"></script>
   <script src="project-settings.js"></script>
-  <script src="permission-settings.js"></script>
   <script src="idle-watchdog-settings.js"></script>
   <script src="mcp-budget-settings.js"></script>
   <script src="settings.js"></script>

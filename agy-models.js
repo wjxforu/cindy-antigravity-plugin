@@ -16,6 +16,7 @@
  * `tier`. A session that cannot start because agy is not signed in reports `not-signed-in`.
  */
 
+const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -150,7 +151,7 @@ function rememberModelSession(sessionId, options) {
     }
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || readModelSession(options) === sessionId) return;
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    const tmp = `${file}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ sessionId }) + '\n', { encoding: 'utf8', mode: 0o600 });
     try {
       fs.renameSync(tmp, file);

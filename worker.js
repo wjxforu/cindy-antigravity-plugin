@@ -51,7 +51,6 @@ const { listModels, readModelSession, rememberModelSession } = require('./agy-mo
 const account = require('./agy-account.js');
 const { projectSettings } = require('./project-directories.js');
 const { mcpBudgetSettings } = require('./agy-mcp-budget.js');
-const { permissionSettings } = require('./agy-permissions.js');
 const { idleWatchdogSettings } = require('./agy-idle-watchdog.js');
 
 const HARNESS_ID = 'agy';
@@ -79,6 +78,7 @@ let usageRead;
 let accountStatusRead;
 let maintenanceActive = false;
 let customPathPending = 0;
+let modelSourceRevision = 0;
 let customPathQueue = Promise.resolve();
 let activeLoginPromise = null;
 
@@ -97,6 +97,7 @@ async function applyCustomPath(params) {
   usageRead = undefined;
   accountStatusRead = undefined;
   // Like main.js, start the model listing of the new executable afresh.
+  modelSourceRevision += 1;
   rememberModelSession(null);
   const pendingLogin = activeLoginPromise;
   if (pendingLogin) {
@@ -118,13 +119,6 @@ const handlers = {
   mcpBudgetSettings(params) {
     try {
       return mcpBudgetSettings(params);
-    } catch (error) {
-      return { error: error.message };
-    }
-  },
-  permissionSettings(params) {
-    try {
-      return permissionSettings(params);
     } catch (error) {
       return { error: error.message };
     }
@@ -183,9 +177,11 @@ const handlers = {
     if (!accountStatusRead) {
       // Callers share one check (one agy at a time), each with its own deadline.
       const sessionId = readModelSession();
-      const read = account.accountStatus(sessionId ? { sessionId } : {}).catch(() => null).finally(() => {
-        if (accountStatusRead === read) accountStatusRead = undefined;
-      });
+      const read = account.accountStatus(sessionId ? { sessionId } : {})
+        .then((result) => (accountStatusRead === read ? result : null), () => null)
+        .finally(() => {
+          if (accountStatusRead === read) accountStatusRead = undefined;
+        });
       accountStatusRead = read;
     }
     return withDeadline(accountStatusRead, ACCOUNT_STATUS_DEADLINE_MS, null);
@@ -213,8 +209,11 @@ const handlers = {
     return account.logout().finally(() => { accountStatusRead = undefined; });
   },
   async listModels(params) {
+    const revision = modelSourceRevision;
     return listModels(params).then((result) => {
-      if (result && typeof result.sessionId === 'string') rememberModelSession(result.sessionId);
+      if (revision === modelSourceRevision && typeof result?.sessionId === 'string') {
+        rememberModelSession(result.sessionId);
+      }
       return result;
     }, (error) => ({
       supported: true,

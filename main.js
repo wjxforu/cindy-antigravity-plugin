@@ -811,14 +811,6 @@
         });
         return;
       }
-      if (data.type === 'permission-settings-request') {
-        channel.postMessage({ type: 'permission-settings-ack', reqId: data.reqId });
-        if (!remember(data.reqId)) return;
-        nodeCall('permissionSettings', { params: data.params, timeoutMs: 15000 }).then(function (result) {
-          channel.postMessage({ type: 'permission-settings-result', reqId: data.reqId, result: result });
-        });
-        return;
-      }
       if (data.type === 'idle-watchdog-request') {
         channel.postMessage({ type: 'idle-watchdog-ack', reqId: data.reqId });
         if (!remember(data.reqId)) return;
@@ -896,20 +888,16 @@
     }
   });
 
-  /**
-   * The worker's accountStatus resumes the model-list session for the tier, from its own record. A
-   * plugin upgraded from 0.4.x has that session only in /kv, and start-up skips the listing when a list
-   * was saved: hand it over (the worker keeps one it already has). Starts no agy.
-   */
+  // Restore the saved probe session before publishing the engine so its first account read can use it.
   function shareModelSession() {
-    if (!modelSessionId) return Promise.resolve();
+    if (!modelSessionId) return;
     return nodeCall('adoptModelSession', { params: { sessionId: modelSessionId }, timeoutMs: 10000 });
   }
 
   // Start-up: republish with the saved model list; list from agy only when none was saved yet.
   stateLoaded
     .then(refreshLocale)
+    .then(shareModelSession)
     .then(detect)
-    .then(function () { return refreshModels('if-missing'); })
-    .then(shareModelSession);
+    .then(function () { return refreshModels('if-missing'); });
 })();

@@ -3,14 +3,15 @@
   "id": "agy-acp",
   "name": "Antigravity",
   "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.5.2",
-  "releaseNotes": "新增本机流空闲熔断保护（默认 3 分钟，设置页可调关闭 / 2 / 3 / 4 / 5 / 10 分钟）：回合内主代理及子代理持续无正文/思考/工具增量达到阈值时自动中断并提示发「继续」续跑，避免死等 agy 写死的 10 分钟空闲超时；普通工具、权限审批与合盖休眠期间自动停表，IsDaemon 常驻后台服务自动略过。保留 0.5.1 全部本地增强。",
-  "minCindyVersion": "0.0.0",
-  "githubRelease": "makecindy/cindy-antigravity-plugin",
+  "version": "0.5.6",
+  "releaseNotes": "同步官方 cindy-antigravity-acp 0.5.6 全部更新：原生 ask_question / update_steps 交互卡片适配、配额耗尽警告与重置倒计时识别、Google 账号验证入口、远端 MCP 握手预热、远端与共享工作区同轮插话及子代理支持（需 agy 1.5.18+）；保留 Refine OS 附加目录、MCP 20k 预算裁剪、IsDaemon 自动收口与 0.5.3 流空闲熔断，并移除已由 agy 1.5.16 修复的跳过工具审批临时开关。",
+  "minCindyVersion": "0.1.143",
   "icon": "icon.png",
   "locales": {
     "en": "locales/en.json",
-    "zh-CN": "locales/zh-CN.json"
+    "zh-CN": "locales/zh-CN.json",
+    "ja": "locales/ja.json",
+    "ko": "locales/ko.json"
   },
   "entry": "main.js",
   "launch": "resident",
@@ -38,5 +39,7 @@
         }
       }
     }
-  ]
+  ],
+  "author": "MagicLizi, arnaudbrzh",
+  "whenToUse": "Use when running Cindy tasks with Antigravity through the local agy CLI."
 }
