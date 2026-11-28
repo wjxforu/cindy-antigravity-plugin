@@ -29,7 +29,6 @@ const { isSessionOpen } = require('./agy-mcp.js');
 const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budget.js');
 const { ACP_ARGS, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const { createSessionStartRunner, injectPromptContext } = require('./agy-session-start.js');
-const { createDaemonToolSettler } = require('./agy-daemon-tools.js');
 const { createStreamIdleWatchdog, resolveIdleTimeoutMs } = require('./agy-idle-watchdog.js');
 const remoteWorkspace = require('./remote-workspace.js');
 
@@ -99,9 +98,6 @@ async function run(agyPath) {
   await mcpBudget.start();
 
   const sessionStart = createSessionStartRunner({ agyPath });
-  const daemonTools = createDaemonToolSettler({
-    disabled: process.env.AGY_ACP_DISABLE_DAEMON_SETTLE === '1',
-  });
   let sendToAgent = null;
   let abandonSteeringTurn = null;
   const idleTimeoutMs = resolveIdleTimeoutMs({
@@ -118,7 +114,6 @@ async function run(agyPath) {
       if (finished || stopCode !== null) return;
       const steeringAbandoned = abandonSteeringTurn?.(sessionId, promptIds) || [];
       if (steeringAbandoned.length) idleWatchdog.forgetTimedOutIds(steeringAbandoned);
-      daemonTools.abandonPrompts(sessionId, promptIds);
       if (sendToAgent) {
         sendToAgent(JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId } }) + '\n');
       }
@@ -266,8 +261,7 @@ async function run(agyPath) {
       }
     }
     if (idleWatchdog.shouldDropTimedOutMessage(message)) return null;
-    const afterDaemon = daemonTools.transformAgentMessage(message, line);
-    return idleWatchdog.transformAgentMessage(message, afterDaemon);
+    return idleWatchdog.transformAgentMessage(message, line);
   });
   output.on('error', () => stop('SIGTERM'));
   output.pipe(process.stdout, { end: false });
@@ -288,7 +282,7 @@ async function run(agyPath) {
   // Cindy -> agy. Rewrites session-open frames (project directories and MCP budgets), starts
   // local SessionStart bootstrap in parallel, and injects bootstrap context ahead of the first prompt.
   let input = process.stdin;
-  if (configPath || !disabledBudget || sessionStart.enabled || daemonTools.enabled || idleWatchdog.enabled) {
+  if (configPath || !disabledBudget || sessionStart.enabled || idleWatchdog.enabled) {
     const inputStream = new PassThrough();
     input = inputStream;
     input.on('error', () => stop('SIGTERM'));
@@ -324,7 +318,6 @@ async function run(agyPath) {
     sendToAgent = writeToAgent;
 
     const emitPromptWithResult = (request, rawLine, result) => {
-      daemonTools.trackClientMessage(request);
       idleWatchdog.trackClientMessage(request);
       const rewritten = result?.contextText ? injectPromptContext(request, result.contextText) : null;
       writeToAgent(rewritten ? JSON.stringify(rewritten) + '\n' : rawLine);
@@ -344,7 +337,6 @@ async function run(agyPath) {
     const handleSessionPrompt = (request, rawLine, sid) => {
       const binding = sessionJobs.get(sid);
       if (!binding || binding.consumed) {
-        daemonTools.trackClientMessage(request);
         idleWatchdog.trackClientMessage(request);
         writeToAgent(rawLine);
         return;
@@ -377,7 +369,6 @@ async function run(agyPath) {
         return;
       }
       if (request?.method === undefined && request?.id !== undefined) {
-        daemonTools.trackClientMessage(request);
         idleWatchdog.trackClientMessage(request);
         writeToAgent(line);
         return;
@@ -420,7 +411,6 @@ async function run(agyPath) {
         return;
       }
       if (request?.method === 'session/close' && sid) {
-        daemonTools.trackClientMessage(request);
         idleWatchdog.trackClientMessage(request);
         invalidateSessionOpen(sid, ++nextOpenToken);
         const entry = waitingBySession.get(sid);
@@ -492,7 +482,6 @@ async function run(agyPath) {
           if (request.id !== undefined) boundedSet(pendingOpenJobs, request.id, { sessionId: sid, open });
         }
       }
-      daemonTools.trackClientMessage(request);
       idleWatchdog.trackClientMessage(request);
       writeToAgent(nextParams ? JSON.stringify({ ...request, params: nextParams }) + '\n' : line);
     };

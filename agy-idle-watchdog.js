@@ -5,7 +5,16 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { isObject, isSessionOpen } = require('./agy-mcp.js');
-const { isDaemonToolPayload } = require('./agy-daemon-tools.js');
+
+/**
+ * Antigravity explicitly marks background support processes and standing crons with `IsDaemon: true`.
+ * Relying strictly on this explicit signal avoids misclassifying finite shell commands as daemons.
+ */
+function isDaemonToolPayload(payload) {
+  if (!isObject(payload)) return false;
+  const input = isObject(payload.rawInput) ? payload.rawInput : isObject(payload.args) ? payload.args : null;
+  return isObject(input) && input.IsDaemon === true;
+}
 
 const DEFAULT_TIMEOUT_SECONDS = 180;
 const MIN_TIMEOUT_SECONDS = 30;
@@ -582,6 +591,7 @@ module.exports = {
   MAX_TIMEOUT_SECONDS,
   DEFAULT_SLICE_MS,
   DEFAULT_SUSPEND_GAP_MS,
+  isDaemonToolPayload,
   isAsyncDelegationToolPayload,
   isSubagentToolCallId,
   idleWatchdogSettingsPath,

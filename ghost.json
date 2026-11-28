@@ -3,8 +3,8 @@
   "id": "agy-acp",
   "name": "Antigravity",
   "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.5.6",
-  "releaseNotes": "同步官方 cindy-antigravity-acp 0.5.6 全部更新：原生 ask_question / update_steps 交互卡片适配、配额耗尽警告与重置倒计时识别、Google 账号验证入口、远端 MCP 握手预热、远端与共享工作区同轮插话及子代理支持（需 agy 1.5.18+）；保留 Refine OS 附加目录、MCP 20k 预算裁剪、IsDaemon 自动收口与 0.5.3 流空闲熔断，并移除已由 agy 1.5.16 修复的跳过工具审批临时开关。",
+  "version": "0.5.7",
+  "releaseNotes": "撤除 0.5.1 新增的 IsDaemon 回合结束伪造完成补丁（Cindy 0.1.149 已随 #13004 / PR #13012 在侧边栏状态层原生过滤常驻服务），避免该补丁绕过 Cindy 30 分钟空闲回收保活机制导致后台服务被连带终止；保留 Refine OS 附加目录、MCP 20k 预算裁剪与流空闲熔断保护。",
   "minCindyVersion": "0.1.143",
   "icon": "icon.png",
   "locales": {

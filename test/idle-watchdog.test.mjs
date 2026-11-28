@@ -15,6 +15,7 @@ const {
   createStreamIdleWatchdog,
   idleWatchdogSettings,
   idleWatchdogSettingsPath,
+  isDaemonToolPayload,
   readIdleWatchdogTimeoutSeconds,
   resolveIdleTimeoutMs,
 } = require(path.join(root, 'agy-idle-watchdog.js'));
@@ -64,6 +65,21 @@ function sendAgent(watchdog, msg) {
   const raw = JSON.stringify(msg) + '\n';
   return watchdog.transformAgentMessage(msg, raw);
 }
+
+describe('daemon tool identification', () => {
+  test('only recognizes explicit IsDaemon === true payloads', () => {
+    assert.equal(isDaemonToolPayload({ rawInput: { CommandLine: 'pnpm dev', IsDaemon: true } }), true);
+    assert.equal(isDaemonToolPayload({ args: { CronExpression: '*/5 * * * *', IsDaemon: true } }), true);
+
+    assert.equal(isDaemonToolPayload({ rawInput: { CommandLine: 'pnpm dev', IsDaemon: false } }), false);
+    assert.equal(isDaemonToolPayload({ rawInput: { CommandLine: 'pnpm dev' } }), false);
+    assert.equal(isDaemonToolPayload({ rawInput: { CommandLine: 'nginx -t' } }), false);
+    assert.equal(isDaemonToolPayload({ rawInput: { CommandLine: 'command -v vite && vite build' } }), false);
+    assert.equal(isDaemonToolPayload({ rawInput: { Prompt: 'review code', Role: 'Reviewer' } }), false);
+    assert.equal(isDaemonToolPayload({ rawInput: { IsDaemon: 'true' } }), false);
+    assert.equal(isDaemonToolPayload(null), false);
+  });
+});
 
 describe('idle watchdog settings & resolution', () => {
   test('defaults to 180s, saves/resets atomically, rejects invalid values, and honors env overrides', (t) => {
@@ -739,7 +755,7 @@ process.stdin.on('end', () => {
     assert.equal(await b.closed, 0);
   });
 
-  test('clears steering and daemonTools state even when agy ignores session/cancel, and disarms on stdin end', async (t) => {
+  test('clears steering state even when agy ignores session/cancel, leaves daemon tool open on end_turn, and disarms on stdin end', async (t) => {
     const b = runBridgeScenario(t, { AGY_ACP_IDLE_TIMEOUT_MS: '180' });
     b.send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
     await b.waitForMsg((m) => m.id === 0);
@@ -758,7 +774,7 @@ process.stdin.on('end', () => {
     assert.equal(steerDead.result?.reason, 'noRunningTurn');
 
     // 3. Reusing the exact timed-out request id (2) works cleanly without being dropped by steering or watchdog,
-    //    registers for steering, and settles its daemon tool on end_turn.
+    //    registers for steering, and leaves its daemon tool open past end_turn so Cindy keeps the runtime alive.
     b.send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'sess-idle', prompt: [{ type: 'text', text: 'fresh-daemon-and-steer' }] } });
     await b.waitForMsg((m) => m.params?.update?.toolCallId === 'call-fresh-daemon');
     b.send({ jsonrpc: '2.0', id: 'steer-live', method: '_session/steering', params: { sessionId: 'sess-idle', prompt: [{ type: 'text', text: 'finish' }] } });
@@ -766,7 +782,7 @@ process.stdin.on('end', () => {
     assert.equal(steerLive.result?.outcome, 'injected');
     const resReused = await b.waitForMsg((m) => m.id === 2 && m.result?.stopReason === 'end_turn');
     assert.equal(resReused.result?.stopReason, 'end_turn');
-    assert.ok(b.messages.some((m) => m.params?.update?.toolCallId === 'call-fresh-daemon' && m.params?.update?.status === 'completed'));
+    assert.equal(b.messages.some((m) => m.params?.update?.toolCallId === 'call-fresh-daemon' && m.params?.update?.status === 'completed'), false);
 
     // 3b. Steered turn where agy completes original prompt early and hangs on steer prompt:
     //     abandonTurn must still forget originalId so reusing it on a local reply path works.
