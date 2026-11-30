@@ -109,14 +109,28 @@ function mcpArguments(input) {
   return {};
 }
 
+function normalizeMcpServerName(server) {
+  return typeof server === 'string' ? server.replace(/[^A-Za-z0-9_]/g, '_') : '';
+}
+
+function mcpToolPrefixes(server) {
+  if (typeof server !== 'string' || !server) return [];
+  return [...new Set([
+    `mcp_${server}_`,
+    `mcp_${server.replace(/[^A-Za-z0-9_-]/g, '_')}_`,
+    `mcp_${normalizeMcpServerName(server)}_`,
+  ])];
+}
+
 /** Use the longest matching server name because server names can themselves contain underscores. */
 function directMcpTool(name, serverNames) {
   if (typeof name !== 'string' || !name.startsWith('mcp_')) return null;
   let found = null;
   for (const server of serverNames) {
-    const prefix = `mcp_${server.replace(/[^A-Za-z0-9_]/g, '_')}_`;
-    if (name.startsWith(prefix) && name.length > prefix.length && (!found || server.length > found.server.length)) {
-      found = { server, tool: name.slice(prefix.length) };
+    for (const prefix of mcpToolPrefixes(server)) {
+      if (name.startsWith(prefix) && name.length > prefix.length && (!found || server.length > found.server.length)) {
+        found = { server, tool: name.slice(prefix.length) };
+      }
     }
   }
   return found;
@@ -165,5 +179,7 @@ module.exports = {
   completeInitializeResult,
   isObject,
   isSessionOpen,
+  mcpToolPrefixes,
+  normalizeMcpServerName,
   normalizeMcpToolCall,
 };

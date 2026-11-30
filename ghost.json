@@ -3,8 +3,8 @@
   "id": "agy-acp",
   "name": "Antigravity",
   "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.7.5",
-  "releaseNotes": "同步官方市场 cindy-antigravity-acp 0.7.5（上游总仓 e76f582，清单 0.7.2）全部更新：远程与分享任务在 agy 1.5.19+ 下改用默认 Agent 避免自定义 Agent 的 4 倍 Gemini 配额消耗（覆盖默认账号、新增账号、文件令牌与 SSH）、支持多 Google 账号隔离与模型供应商统一管理、按账号模型目录区分额度窗口、结合会话日志精准识别回合中途配额/容量/认证告警、账号验证页上报、默认账号查额度前先验登录与失败退避、直选模型排前并将 Orchestrator 降权标注、远程/分享任务支持 ACP systemPrompt；保留 Refine OS 附加目录、MCP 20k 预算裁剪、流空闲熔断保护与本机开场工作区初始化。",
+  "version": "0.7.6",
+  "releaseNotes": "修复远程/分享默认 Agent 模式下 PreToolUse hookMatcher 与 directMcpTool 将含连字符/点号 MCP server 名仅按替换下划线匹配、导致 agy 1.5.20 保留连字符的自定义 MCP（如 custom_my-tool）被误拦截的问题（同时放行与识别原始前缀、保留连字符前缀与全下划线规范化前缀）。",
   "minCindyVersion": "0.1.148",
   "icon": "icon.png",
   "locales": {
