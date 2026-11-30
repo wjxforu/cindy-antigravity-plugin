@@ -24,10 +24,16 @@ const { PassThrough } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
 const { createVerification } = require('./agy-verification.js');
 const { attachSteering, lineTransform } = require('./agy-steering.js');
-const { accountErrorRelay } = require('./agy-account-errors.js');
+const {
+  ACCOUNT_DIR_EXIT_CODE,
+  accountDirProblem,
+  ensureAccountSubdirs,
+  parseAccountDirArg,
+} = require('./agy-account-dir.js');
+const { accountErrorRelay, isolationViolationLine } = require('./agy-account-errors.js');
 const { isSessionOpen } = require('./agy-mcp.js');
 const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budget.js');
-const { ACP_ARGS, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
+const { acpArgsFor, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const { createSessionStartRunner, injectPromptContext } = require('./agy-session-start.js');
 const { createStreamIdleWatchdog, resolveIdleTimeoutMs } = require('./agy-idle-watchdog.js');
 const remoteWorkspace = require('./remote-workspace.js');
@@ -75,7 +81,15 @@ function boundedSet(map, key, value, max = 64) {
   map.set(key, value);
 }
 
-async function run(agyPath) {
+async function run(agyPath, options) {
+  let acpArgs;
+  try {
+    acpArgs = acpArgsFor(options);
+  } catch (error) {
+    exitAfterStderr(`[agy-acp] Cannot use the requested Antigravity account directory (${describe(error)}).`, ACCOUNT_DIR_EXIT_CODE);
+    return;
+  }
+
   const { readConfigPath, projectDirectories } = require('./project-directories.js');
   let configPath;
   try {
@@ -100,6 +114,8 @@ async function run(agyPath) {
   const sessionStart = createSessionStartRunner({ agyPath });
   let sendToAgent = null;
   let abandonSteeringTurn = null;
+  let detachSteering = null;
+  let stdoutRelay = null;
   const idleTimeoutMs = resolveIdleTimeoutMs({
     onError: (error) => {
       process.stderr.write(`[agy-acp] Ignoring invalid idle watchdog settings: ${describe(error)}\n`);
@@ -127,10 +143,14 @@ async function run(agyPath) {
     },
   });
 
-  const verification = createVerification(agyPath);
+  const verification = createVerification(agyPath, options && options.accountDir ? { accountDir: options.accountDir } : undefined);
   let child;
   try {
-    child = spawnAgy(agyPath, ACP_ARGS, { logFile: verification?.taskLog, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawnAgy(agyPath, acpArgs, {
+      ...options,
+      ...(verification ? { logFile: verification.taskLog } : {}),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
   } catch (error) {
     verification?.dispose();
     idleWatchdog.close();
@@ -546,15 +566,28 @@ async function run(agyPath) {
     process.stdin.on('error', () => stop('SIGTERM'));
   }
 
-  const { detach: detachSteering, relay: stdoutRelay, abandonTurn } = attachSteering(
+  const steeringAttachment = attachSteering(
     input,
     output,
     child,
     () => stop('SIGTERM'),
-    accountErrorRelay(),
+    accountErrorRelay(Date.now, {
+      ...(verification ? { taskLog: verification.taskLog } : {}),
+      ...(options && options.accountDir ? {
+        accountDir: options.accountDir,
+        onIsolationViolation: (violation) => {
+          try {
+            process.stderr.write(isolationViolationLine(violation));
+          } catch { /* ignore */ }
+          setImmediate(() => stop('SIGTERM'));
+        },
+      } : {}),
+    }),
     verification,
   );
-  abandonSteeringTurn = abandonTurn;
+  detachSteering = steeringAttachment.detach;
+  stdoutRelay = steeringAttachment.relay;
+  abandonSteeringTurn = steeringAttachment.abandonTurn;
 
   child.on('error', (error) => {
     if (child.pid === undefined) {
@@ -637,7 +670,7 @@ function missingAgyMessage() {
  * The project is on another computer: only an agy that is known to honour the restricted agent
  * may run the task. Any doubt ends here, before agy sees a single message.
  */
-async function runRemoteWorkspace() {
+async function runRemoteWorkspace(options) {
   const found = await detectAgy();
   if (!found.path) {
     exitAfterStderr(missingAgyMessage(), NOT_FOUND_EXIT_CODE);
@@ -654,8 +687,16 @@ async function runRemoteWorkspace() {
     );
     return;
   }
+  let acpArgs;
+  try {
+    acpArgs = acpArgsFor(options);
+  } catch (error) {
+    exitAfterStderr(`[agy-acp] Cannot use the requested Antigravity account directory (${describe(error)}).`, ACCOUNT_DIR_EXIT_CODE);
+    return;
+  }
   remoteWorkspace.startRemoteWorkspace(found.path, {
-    acpArgs: ACP_ARGS,
+    acpArgs,
+    ...(options && options.accountDir ? { accountDir: options.accountDir } : {}),
     agyVersion: found.version,
     guest: remoteWorkspace.isGuestWorkspaceLaunch(process.argv),
     spawnAgy,
@@ -668,13 +709,37 @@ async function runRemoteWorkspace() {
   });
 }
 
-if (remoteWorkspace.isRemoteWorkspaceLaunch(process.argv)) {
-  runRemoteWorkspace();
-} else {
-  const agyPath = resolveAgy();
-  if (agyPath) {
-    run(agyPath).catch((error) => {
-      exitAfterStderr(`[agy-acp] Failed to start Antigravity bridge (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
-    });
-  } else exitAfterStderr(missingAgyMessage(), NOT_FOUND_EXIT_CODE);
+function resolveAccountLaunchOptions() {
+  const parsed = parseAccountDirArg(process.argv);
+  if (!parsed.present) return {};
+  if (parsed.error) {
+    exitAfterStderr(`[agy-acp] Invalid account directory argument: ${parsed.error}.`, ACCOUNT_DIR_EXIT_CODE);
+    return null;
+  }
+  const problem = accountDirProblem(parsed.accountDir);
+  if (problem) {
+    exitAfterStderr(`[agy-acp] Account directory is unavailable (${problem}); refusing to fall back to the default login.`, ACCOUNT_DIR_EXIT_CODE);
+    return null;
+  }
+  try {
+    ensureAccountSubdirs(parsed.accountDir);
+  } catch (error) {
+    exitAfterStderr(`[agy-acp] Could not prepare account directory (${describe(error)}); refusing to fall back to the default login.`, ACCOUNT_DIR_EXIT_CODE);
+    return null;
+  }
+  return { accountDir: parsed.accountDir };
+}
+
+const accountOptions = resolveAccountLaunchOptions();
+if (accountOptions !== null) {
+  if (remoteWorkspace.isRemoteWorkspaceLaunch(process.argv)) {
+    runRemoteWorkspace(accountOptions);
+  } else {
+    const agyPath = resolveAgy();
+    if (agyPath) {
+      run(agyPath, accountOptions).catch((error) => {
+        exitAfterStderr(`[agy-acp] Failed to start Antigravity bridge (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
+      });
+    } else exitAfterStderr(missingAgyMessage(), NOT_FOUND_EXIT_CODE);
+  }
 }

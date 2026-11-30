@@ -186,8 +186,13 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
           if (id !== undefined) allIds.add(id);
         }
       }
+      const flushHeld = (item) => {
+        if (!toClient.destroyed && !toClient.writableEnded && !toClient.readableEnded) {
+          toClient.push(encode(item));
+        }
+      };
       for (const id of allIds) {
-        errorRelay.response({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+        errorRelay.response({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } }, flushHeld);
       }
     }
     return ids;

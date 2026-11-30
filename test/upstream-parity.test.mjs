@@ -147,6 +147,45 @@ describe('upstream 0.5.6 parity seams', () => {
     assert.equal(typeof reply11.error.data?._meta?.cindy?.resetsAt, 'number');
   });
 
+  test('abandonTurn flushes any held account warning chunk to the client', async () => {
+    const { handle, receivedByClient, sendClient, sendAgent, flush } = createFakeRelay();
+    sendClient({ id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    sendAgent({
+      id: 1,
+      result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' } },
+    });
+    sendClient({ id: 2, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+    sendAgent({ id: 2, result: { sessionId: 's-warn' } });
+    sendClient({ id: 20, method: 'session/prompt', params: { sessionId: 's-warn', prompt: [{ type: 'text', text: 'go' }] } });
+    await flush();
+
+    const warningText = '\n⚠ Individual quota reached. Resets in 30m.\n';
+    sendAgent({
+      method: 'session/update',
+      params: {
+        sessionId: 's-warn',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: warningText },
+        },
+      },
+    });
+    await flush();
+    assert.equal(
+      receivedByClient.some((m) => m.method === 'session/update' && m.params?.update?.content?.text === warningText),
+      false,
+      'warning chunk should be held while prompt is still open',
+    );
+
+    assert.deepEqual(handle.abandonTurn('s-warn', [20]), [20]);
+    await flush();
+    assert.equal(
+      receivedByClient.some((m) => m.method === 'session/update' && m.params?.update?.content?.text === warningText),
+      true,
+      'abandonTurn must flush held warning chunk so the user keeps quota/auth context',
+    );
+  });
+
   test('isAsyncDelegationToolPayload recognizes canonical payload.name and does not let title override a non-delegation name', () => {
     assert.equal(
       isAsyncDelegationToolPayload({ name: 'invoke_subagent', title: 'Delegating Codebase Researcher' }),

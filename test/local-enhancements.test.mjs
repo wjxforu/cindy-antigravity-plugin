@@ -1,0 +1,2199 @@
+// Run: node --test
+//
+// Exercises the real entry files (worker.js, agy-acp.js) as child processes against
+// a fake `agy` placed on PATH (a Node script plus a `.cmd` wrapper on Windows or a
+// `sh` wrapper elsewhere). Each test gets its own temp directory, HOME and PATH, so
+// the tests run in parallel and do not see a real agy installation.
+
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const isWin = process.platform === 'win32';
+
+const RESULT_JSON =
+  '{"protocolVersion":1,"agentCapabilities":{"loadSession":false,"promptCapabilities":{"image":false},' +
+  '"sessionCapabilities":{"additionalDirectories":{}}},' +
+  '"agentInfo":{"name":"fake-agy","title":"假 AGY ✓","version":"0.2.2"},"authMethods":[]}';
+const INITIALIZE =
+  '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}\n';
+const EXPECTED_RESPONSE = Buffer.from(`{"jsonrpc":"2.0","id":0,"result":${RESULT_JSON}}\n`, 'utf8');
+const FOLLOWUP_REQUEST = '{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}\n';
+const EXPECTED_FOLLOWUP = Buffer.from('{"jsonrpc":"2.0","id":1,"result":{"ok":"假 AGY ✓"}}\n', 'utf8');
+
+const EXPECTED_ACP_ARGS = ['--settings', '{"useG1Credits":false}', 'acp', '--disable-telemetry'];
+
+const FAKE_AGY_SOURCE = `'use strict';
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_AGY_IGNORE_TERM === '1') process.on('SIGTERM', () => {});
+// A pinned FAKE_AGY_VERSION (custom-path test) makes usage report that version; otherwise the generic block below answers.
+if (process.env.FAKE_AGY_VERSION && args.includes('/usage')) {
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', num_turns: 0,
+    command: { name: 'usage', data: { groups: [{ name: process.env.FAKE_AGY_VERSION, buckets: [{ window: '5h', remaining_fraction: 0.75 }] }] } } }));
+  process.exit(0);
+}
+if (args.at(-1) === '/usage') {
+  if (process.env.FAKE_AGY_LAUNCHFILE) {
+    fs.writeFileSync(process.env.FAKE_AGY_LAUNCHFILE, process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? '');
+  }
+  const groups = [{ name: 'Test', buckets: [{ window: 'weekly', remaining_fraction: 0.5 }] }];
+  process.stdout.write(JSON.stringify({ status: 'SUCCESS', num_turns: 0, command: { name: 'usage', data: { groups } } }));
+  process.exit(0);
+}
+if (args.length === 1 && args[0] === '--version') {
+  if (process.env.FAKE_AGY_BROKEN === '1') {
+    process.stderr.write('agy requires Node.js >= 24.9.0\\n');
+    process.exit(1);
+  }
+  process.stdout.write('agy ' + (process.env.FAKE_AGY_VERSION || '0.2.2') + '\\n');
+  process.exit(0);
+}
+// Remote-workspace mode: the session process runs under the restricted agent of its working directory.
+if (args[0] === '--log-file' && require('node:path').isAbsolute(args[1]) && require('node:path').basename(args[1]) === 'session.log') args.splice(0, 2);
+const REMOTE_ARGS = ${JSON.stringify(JSON.stringify([...EXPECTED_ACP_ARGS, '--agent', 'cindy-remote']))};
+if (JSON.stringify(args) === REMOTE_ARGS) {
+  const record = (extra) => fs.writeFileSync(process.env.FAKE_AGY_LAUNCHFILE, JSON.stringify(Object.assign({
+    args, cwd: process.cwd(), files: fs.readdirSync(process.cwd()),
+    definition: fs.readFileSync('.agents/agents/cindy-remote.md', 'utf8'),
+  }, extra)));
+  record({});
+  if (process.env.FAKE_AGY_PIDFILE) fs.writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+  const send = (message) => process.stdout.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, message)) + '\\n');
+  const MCP_CALL = { toolCallId: 'call-1', name: 'call_mcp_tool', kind: 'execute', title: 'MCP Tool Bash',
+    args: { Arguments: { command: 'ls' }, ServerName: 'cindy_exec', ToolName: 'Bash' },
+    rawInput: { Arguments: { command: 'ls' }, ServerName: 'cindy_exec', ToolName: 'Bash' } };
+  // In a resumed session agy 1.5.13 reports the same call as a tool of its own name, with a summary it adds.
+  const DIRECT_CALL = { toolCallId: 'call-1', name: 'mcp_cindy_exec_Bash', kind: 'other', title: 'Run mcp_cindy_exec_Bash',
+    args: { command: 'ls', toolSummary: 'List files' }, rawInput: { command: 'ls', toolSummary: 'List files' } };
+  let call = MCP_CALL;
+  let promptId = null;
+  let lines = '';
+  process.stdin.on('data', (chunk) => {
+    lines += chunk.toString('utf8');
+    let index;
+    while ((index = lines.indexOf('\\n')) !== -1) {
+      const line = lines.slice(0, index);
+      lines = lines.slice(index + 1);
+      if (!line.trim()) continue;
+      const message = JSON.parse(line);
+      if (message.method === 'initialize') {
+        send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } });
+      } else if (message.method === 'session/new' || message.method === 'session/resume') {
+        record({ method: message.method, session: message.params });
+        if (message.method === 'session/resume') call = DIRECT_CALL;
+        send({ id: message.id, result: { sessionId: 'sess-1', configOptions: [] } });
+      } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'native') {
+        // An agy that ignored the agent's tool list: one of its own tools runs, and the turn stays open.
+        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call', toolCallId: 'call-n',
+          name: 'write_to_file', kind: 'edit', title: 'note.txt', status: 'in_progress' } } });
+      } else if (message.method === 'session/prompt') {
+        promptId = message.id;
+        send({ id: 'perm-1', method: 'session/request_permission', params: { sessionId: 'sess-1',
+          toolCall: Object.assign({ sessionUpdate: 'tool_call', status: 'pending' }, call),
+          options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } });
+      } else if (message.id === 'perm-1') {
+        send({ method: 'session/update', params: { sessionId: 'sess-1', update: Object.assign({ sessionUpdate: 'tool_call', status: 'in_progress' }, call) } });
+        // A later update without the arguments still carries agy's own name for the call.
+        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-1',
+          kind: call.kind, title: call.title, status: 'completed', rawOutput: 'a.txt\\n' } } });
+        send({ id: promptId, result: { stopReason: 'end_turn', answered: message.result.outcome.optionId } });
+      }
+    }
+  });
+  process.stdin.on('end', () => process.stdout.write('', () => process.exit(0)));
+  return;
+}
+// The arguments Cindy's entry must use: session settings (no paid credits), ACP, no telemetry.
+if (args[0] === '--log-file' && require('node:path').isAbsolute(args[1]) && require('node:path').basename(args[1]) === 'session.log') args.splice(0, 2);
+if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(EXPECTED_ACP_ARGS))}) {
+  process.stderr.write('fake-agy: unexpected arguments ' + JSON.stringify(args) + '\\n');
+  process.exit(2);
+}
+if (process.env.FAKE_AGY_ARGSFILE) fs.writeFileSync(process.env.FAKE_AGY_ARGSFILE, JSON.stringify(args));
+if (process.env.FAKE_AGY_PIDFILE) fs.writeFileSync(process.env.FAKE_AGY_PIDFILE, String(process.pid));
+if (process.env.FAKE_AGY_HOLD_TERM === '1') {
+  process.on('SIGTERM', () => {
+    if (process.env.FAKE_AGY_TERM_FILE) fs.writeFileSync(process.env.FAKE_AGY_TERM_FILE, 'term');
+  });
+}
+// An agy that dies before answering ACP (e.g. a broken update).
+if (process.env.FAKE_AGY_CRASH === '1') process.exit(3);
+process.stderr.write('fake-agy: ready\\n');
+const STATE = process.env.FAKE_AGY_STATE;
+if (STATE) {
+  // Sign-in mode: an agent that offers Google sign-in and logout (like agy 1.5.12), keeps its sign-in
+  // in FAKE_AGY_STATE and logs every ACP method it receives to FAKE_AGY_STATE + '.log'.
+  const signedIn = () => fs.existsSync(STATE) && fs.readFileSync(STATE, 'utf8') === 'signed-in';
+  const TIER = { antigravity: { tier: { name: 'Google AI Pro', id: 'g1-pro-tier', upgradeUri: 'https://example.test/upgrade' } } };
+  const send = (message) => process.stdout.write(JSON.stringify(Object.assign({ jsonrpc: '2.0' }, message)) + '\\n');
+  const authRequired = (id) => send({ id, error: { code: -32000, message: 'Authentication required' } });
+  let lines = '';
+  process.stdin.on('data', (chunk) => {
+    lines += chunk.toString('utf8');
+    let index;
+    while ((index = lines.indexOf('\\n')) !== -1) {
+      const line = lines.slice(0, index);
+      lines = lines.slice(index + 1);
+      if (!line.trim()) continue;
+      const { id, method, params } = JSON.parse(line);
+      fs.appendFileSync(STATE + '.log', method + (method === 'authenticate' ? ':' + params.methodId : '') + '\\n');
+      if (method === 'initialize') {
+        if (process.env.FAKE_AGY_LOGIN === 'hang-init') continue;
+        send({ id, result: { protocolVersion: 1, authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+          agentCapabilities: { auth: { logout: {} }, sessionCapabilities: { list: {}, resume: {}, close: {} } } } });
+      } else if (method === 'authenticate') {
+        if (params.methodId !== 'oauth-personal') send({ id, error: { code: -32602, message: 'Unsupported auth method' } });
+        else if (process.env.FAKE_AGY_LOGIN !== 'hang') {
+          fs.writeFileSync(STATE, 'signed-in');
+          send({ id, result: { _meta: TIER } });
+        }
+      } else if (method === 'logout') {
+        fs.writeFileSync(STATE, 'signed-out');
+        send({ id, result: {} });
+      } else if (method === 'session/list' || method === 'session/resume') {
+        if (!signedIn()) authRequired(id);
+        else send({ id, result: method === 'session/list' ? { sessions: [] } : { _meta: TIER } });
+      } else if (method === 'session/new') {
+        if (!signedIn()) authRequired(id);
+        else send({ id, result: { sessionId: 'fake-session', configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: 'fake-model',
+          options: [{ value: 'fake-model', name: 'Fake ' + (process.env.FAKE_AGY_VERSION || '0.2.2') }] }] } });
+      } else {
+        send({ id, result: {} });
+      }
+    }
+  });
+  process.stdin.on('end', () => process.exit(0));
+}
+const RESULT_JSON = ${JSON.stringify(RESULT_JSON)};
+let buffered = '';
+if (!STATE) process.stdin.on('data', (chunk) => {
+  buffered += chunk.toString('utf8');
+  let index;
+  while ((index = buffered.indexOf('\\n')) !== -1) {
+    const line = buffered.slice(0, index);
+    buffered = buffered.slice(index + 1);
+    if (!line.trim()) continue;
+    const message = JSON.parse(line);
+    let bytes;
+    if (message.method === 'initialize') {
+      let result = RESULT_JSON;
+      if (process.env.FAKE_AGY_NO_SESSION_DIRS === '1') {
+        const info = JSON.parse(result);
+        delete info.agentCapabilities.sessionCapabilities;
+        result = JSON.stringify(info);
+      }
+      if (process.env.FAKE_AGY_STEERING === '1') {
+        const info = JSON.parse(result);
+        info.agentInfo.name = 'Antigravity ACP Server';
+        info.agentInfo.version = '1.5.14';
+        result = JSON.stringify(info);
+      }
+      bytes = Buffer.from('{"jsonrpc":"2.0","id":' + JSON.stringify(message.id) + ',"result":' + result + '}\\n', 'utf8');
+    } else if (message.method === 'session/resume') {
+      if (process.env.FAKE_AGY_ALLOW_RESUME === '1') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessionId: message.params.sessionId, cwd: message.params.cwd } }) + '\\n');
+        continue;
+      }
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'Unknown session' } }) + '\\n');
+      continue;
+    } else if (message.method === 'session/new' || message.method === 'session/load') {
+      if (message.method === 'session/load' && process.env.FAKE_AGY_NULL_LOAD_RESULT === '1') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: null }) + '\\n');
+        continue;
+      }
+      const result = { cwd: message.params.cwd, additionalDirectories: message.params.additionalDirectories ?? [] };
+      if (message.method === 'session/new' && process.env.FAKE_AGY_SESSION_ID) result.sessionId = process.env.FAKE_AGY_SESSION_ID;
+      if (message.method === 'session/new' && process.env.FAKE_AGY_SESSION_BY_CWD === '1') {
+        result.sessionId = 'sess-' + require('node:path').basename(message.params.cwd);
+      }
+      if (message.method === 'session/load' && process.env.FAKE_AGY_ECHO_PROMPT === '1') {
+        result.sessionId = message.params.testResultSid || message.params.sessionId;
+      }
+      if (process.env.FAKE_AGY_ECHO_MCP === '1') result.mcpServers = message.params.mcpServers ?? [];
+      if (process.env.FAKE_AGY_ECHO_ARGS === '1') result.args = args;
+      const outLine = JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n';
+      if (message.params.testDelayMs > 0) {
+        setTimeout(() => process.stdout.write(outLine), message.params.testDelayMs);
+      } else {
+        process.stdout.write(outLine);
+      }
+      continue;
+    } else if (process.env.FAKE_AGY_ECHO_CLOSE === '1' && message.method === 'session/close') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { closed: message.params.sessionId } }) + '\\n');
+      continue;
+    } else if (process.env.FAKE_AGY_STEERING === '1' && message.method === 'session/prompt') {
+      if (String(message.id).startsWith('cindy-steer-')) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 4, result: { stopReason: 'cancelled' } }) + '\\n');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { stopReason: 'end_turn' } }) + '\\n');
+      }
+      continue;
+    } else if (process.env.FAKE_AGY_ECHO_PROMPT === '1' && message.method === 'session/prompt') {
+      const result = {
+        stopReason: 'end_turn',
+        sessionId: message.params.sessionId,
+        prompt: message.params.prompt,
+        markerExists: process.env.FAKE_AGY_CHECK_FILE ? fs.existsSync(process.env.FAKE_AGY_CHECK_FILE) : null,
+      };
+      if (process.env.FAKE_AGY_PROMPT_LOG) {
+        fs.appendFileSync(process.env.FAKE_AGY_PROMPT_LOG, JSON.stringify({ id: message.id, sessionId: message.params.sessionId }) + '\\n');
+      }
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
+      continue;
+    } else if (message.method === 'fixture/echo') {
+      bytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: message.params.text }) + String.fromCharCode(10));
+    } else if (message.method === 'fixture/callback') {
+      const callback = { jsonrpc: '2.0', id: 'from-agy', method: 'fixture/check', params: {} };
+      process.stdout.write(JSON.stringify(callback) + String.fromCharCode(10));
+      bytes = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }) + String.fromCharCode(10));
+    } else if (message.method === 'ping') {
+      bytes = Buffer.from('{"jsonrpc":"2.0","id":' + JSON.stringify(message.id) + ',"result":{"ok":"假 AGY ✓"}}\\n', 'utf8');
+    } else {
+      continue;
+    }
+    // Split inside a multi-byte character: the bridge must relay bytes, not text.
+    const cut = bytes.indexOf(Buffer.from('\\u2713', 'utf8')) + 1;
+    process.stdout.write(bytes.subarray(0, cut));
+    setTimeout(() => process.stdout.write(bytes.subarray(cut)), 50);
+  }
+});
+if (!STATE) process.stdin.on('end', () => {
+  if (process.env.FAKE_AGY_EOF_FILE) {
+    fs.writeFileSync(process.env.FAKE_AGY_EOF_FILE, buffered);
+  }
+  if (process.env.FAKE_AGY_IGNORE_EOF === '1') {
+    setInterval(() => {}, 1000);
+    return;
+  }
+  process.stdout.write('', () => process.exit(0));
+});
+`;
+
+function makeFixture(t, { withAgy = true, extraEnv = {} } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-acp-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'bin');
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(bin);
+  fs.mkdirSync(home);
+  const script = path.join(dir, 'fake-agy.js');
+  fs.writeFileSync(script, FAKE_AGY_SOURCE, 'utf8');
+  let agyPath = null;
+  if (withAgy) {
+    if (isWin) {
+      agyPath = path.join(bin, 'agy.cmd');
+      fs.writeFileSync(agyPath, `@"${process.execPath}" "${script}" %*\r\n`);
+    } else {
+      agyPath = path.join(bin, 'agy');
+      fs.writeFileSync(agyPath, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`);
+      fs.chmodSync(agyPath, 0o755);
+    }
+  }
+  const pidFile = path.join(dir, 'agy.pid');
+  const env = { FAKE_AGY_PIDFILE: pidFile, ...extraEnv };
+  if (isWin) {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    Object.assign(env, {
+      SystemRoot: systemRoot,
+      PATH: [bin, path.join(systemRoot, 'System32')].join(';'),
+      USERPROFILE: home,
+      APPDATA: path.join(home, 'AppData', 'Roaming'),
+      LOCALAPPDATA: path.join(home, 'AppData', 'Local'),
+      TEMP: os.tmpdir(),
+      TMP: os.tmpdir(),
+    });
+  } else {
+    Object.assign(env, { PATH: [bin, '/usr/bin', '/bin'].join(':'), HOME: home, TMPDIR: os.tmpdir() });
+  }
+  return { dir, agyPath, pidFile, env };
+}
+
+/** Real installs in fixed system directories would make "not installed" untestable. */
+function systemHasAgy() {
+  if (isWin) return false;
+  return ['/usr/local/bin', '/opt/homebrew/bin'].some((dir) => fs.existsSync(path.join(dir, 'agy')));
+}
+
+function samePath(a, b) {
+  return isWin ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function collect(stream) {
+  const chunks = [];
+  stream.on('data', (chunk) => chunks.push(chunk));
+  return {
+    bytes: () => Buffer.concat(chunks),
+    text: () => Buffer.concat(chunks).toString('utf8'),
+  };
+}
+
+function waitClose(child) {
+  return new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal })));
+}
+
+async function waitFor(predicate, timeoutMs, what) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+function readPid(file) {
+  const text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
+  return text ? Number(text) : null;
+}
+
+function startWorker(env) {
+  const child = spawn(process.execPath, [path.join(root, 'worker.js')], { env, cwd: os.tmpdir(), stdio: 'pipe' });
+  const stderr = collect(child.stderr);
+  const closed = waitClose(child);
+  const waiting = new Map();
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    const message = JSON.parse(line);
+    const next = waiting.get(message.id);
+    waiting.delete(message.id);
+    if (next) next(message);
+  });
+  return {
+    call(request) {
+      return new Promise((resolve) => {
+        waiting.set(request.id, resolve);
+        child.stdin.write(JSON.stringify(request) + '\n');
+      });
+    },
+    async close() {
+      child.stdin.end();
+      const result = await closed;
+      assert.equal(result.code, 0, `worker exit code (stderr: ${stderr.text()})`);
+    },
+  };
+}
+
+function startBridge(env, args = []) {
+  const child = spawn(process.execPath, [path.join(root, 'agy-acp.js'), ...args], { env, cwd: os.tmpdir(), stdio: 'pipe' });
+  return { child, stdout: collect(child.stdout), stderr: collect(child.stderr), closed: waitClose(child) };
+}
+
+
+describe('agy-acp local enhancements', { concurrency: 8, timeout: 20_000 }, () => {
+  test('project settings save one trusted relative path and can disable lookup', async (t) => {
+    const fixture = makeFixture(t);
+    const worker = startWorker(fixture.env);
+    t.after(() => worker.close());
+    let id = 0;
+    const call = async (params) => (await worker.call({
+      jsonrpc: '2.0', id: ++id, method: 'projectSettings', params,
+    })).result;
+    assert.deepEqual(await call({ action: 'list' }), { configPath: null });
+    for (const invalid of [path.join(fixture.dir, 'config.json'), '../config.json', '.']) {
+      assert.match((await call({ action: 'save', configPath: invalid, expectedConfigPath: null })).error, /inside/);
+    }
+    const configPath = '.antigravity/refine-os.local.json';
+    assert.deepEqual(await call({ action: 'save', configPath, expectedConfigPath: null }), { configPath, changed: true });
+    assert.deepEqual(await call({ action: 'list' }), { configPath });
+    assert.deepEqual(await call({ action: 'save', configPath: '', expectedConfigPath: null }), { configPath, conflict: true });
+    assert.deepEqual(await call({ action: 'save', configPath: '', expectedConfigPath: configPath }), { configPath: '', changed: true });
+    assert.deepEqual(await call({ action: 'list' }), { configPath: '' });
+  });
+
+  test('local worktree uses its main project config as session directories', { skip: isWin }, async (t) => {
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_STEERING: '1' } });
+    const container = fs.realpathSync(fixture.dir);
+    const outer = path.join(container, 'outer');
+    const main = path.join(container, 'main');
+    const worktree = path.join(outer, 'linked ');
+    const independent = path.join(outer, 'independent');
+    const git = (...args) => execFileSync('git', args, { stdio: 'ignore' });
+    for (const directory of [outer, main, independent]) git('init', '-q', directory);
+    git('-C', main, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture');
+    git('-C', main, 'worktree', 'add', '-qb', 'linked', worktree);
+    const configPath = '.antigravity/refine-os.local.json';
+    const updatedDir = path.join(main, 'updated skills');
+    const expectedDirs = [updatedDir, main];
+    const mainConfig = path.join(main, configPath);
+    fs.mkdirSync(path.dirname(mainConfig));
+    fs.mkdirSync(updatedDir);
+    fs.writeFileSync(mainConfig, JSON.stringify({ addDirs: ['updated skills', '.'] }));
+    const outerConfig = path.join(outer, configPath);
+    fs.mkdirSync(path.dirname(outerConfig));
+    fs.writeFileSync(outerConfig, JSON.stringify({ addDirs: ['.'] }));
+    const linkedConfig = path.join(worktree, configPath);
+    fs.mkdirSync(path.dirname(linkedConfig));
+    fs.writeFileSync(linkedConfig, JSON.stringify({ addDirs: ['.'] }));
+    const settings = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+    fs.mkdirSync(settings, { recursive: true });
+    fs.writeFileSync(path.join(settings, 'settings.json'), JSON.stringify({ configPath }));
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.bytes().length >= EXPECTED_RESPONSE.length, 8_000, 'initialize response');
+    const initialPid = readPid(fixture.pidFile);
+    const rpc = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    const open = (cwd, id = 2) => rpc(id, 'session/new', { cwd });
+    const replies = () => bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse);
+    const reply = (id) => replies().find((message) => message.id === id);
+
+    // The linked worktree opens with the main checkout's directories and keeps its own cwd.
+    bridge.child.stdin.write(open(worktree));
+    await waitFor(() => bridge.stdout.text().includes('"id":2'), 8_000, 'worktree session response');
+    assert.equal(replies()[0].result._meta.steering.supported, true);
+    assert.equal(replies()[0].result.agentCapabilities.mcpCapabilities.http, true);
+    assert.deepEqual(reply(2).result, { cwd: worktree, additionalDirectories: expectedDirs });
+    bridge.child.stdin.write(rpc(13, 'session/load', { cwd: worktree, sessionId: 'loaded' }));
+    await waitFor(() => bridge.stdout.text().includes('"id":13'), 8_000, 'loaded session response');
+    assert.deepEqual(reply(13).result, { cwd: worktree, additionalDirectories: expectedDirs },
+      'a loaded session carries the project directories too');
+
+    // Every session reads the configuration as it is now, and a project without one opens unchanged.
+    fs.writeFileSync(mainConfig, JSON.stringify({ addDirs: [] }));
+    bridge.child.stdin.write(open(worktree, 9));
+    await waitFor(() => bridge.stdout.text().includes('"id":9'), 8_000, 'second session response');
+    assert.deepEqual(reply(9).result, { cwd: worktree, additionalDirectories: [] });
+    bridge.child.stdin.write(open(independent, 3));
+    await waitFor(() => bridge.stdout.text().includes('"id":3'), 8_000, 'cross-project response');
+    assert.deepEqual(reply(3).result, { cwd: independent, additionalDirectories: [] });
+
+    // Steering and a prompt that carries Unicode line separators still reach agy unchanged.
+    for (const [id, method] of [[4, 'session/prompt'], [5, '_session/steering']]) {
+      bridge.child.stdin.write(JSON.stringify({
+        jsonrpc: '2.0', id, method, params: { sessionId: 'fixture-session', prompt: [{ type: 'text', text: 'test' }] },
+      }) + '\n');
+    }
+    await waitFor(() => bridge.stdout.text().includes('"id":4'), 8_000, 'steered turn completes');
+    assert.deepEqual(reply(5).result, { outcome: 'injected' });
+    assert.deepEqual(reply(4).result, { stopReason: 'end_turn' });
+    const pastedText = '文字'.repeat(750) + String.fromCodePoint(0x2028, 0x2028) + 'Link' + String.fromCodePoint(0x2029) + '末尾';
+    bridge.child.stdin.write(rpc(12, 'fixture/echo', { text: pastedText }));
+    await waitFor(() => bridge.stdout.text().includes('"id":12'), 8_000, 'pasted text response');
+    assert.equal(reply(12).result, pastedText);
+    assert.equal(readPid(fixture.pidFile), initialPid, 'one agy process serves every session');
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+
+    const { projectDirectories } = await import('../project-directories.js');
+    const nonGit = path.join(container, 'non-git');
+    const nonGitConfig = path.join(nonGit, configPath);
+    fs.mkdirSync(path.dirname(nonGitConfig), { recursive: true });
+    fs.writeFileSync(nonGitConfig, JSON.stringify({ addDirs: ['.'] }));
+    assert.deepEqual(projectDirectories(configPath, nonGit), [nonGit]);
+    assert.deepEqual(projectDirectories(configPath, outer), [outer]);
+    assert.deepEqual(projectDirectories(configPath, independent), []);
+    assert.deepEqual(projectDirectories('', outer), []);
+    const bare = path.join(outer, 'bare');
+    git('init', '--bare', '-q', bare);
+    assert.deepEqual(projectDirectories(configPath, bare), []);
+    fs.renameSync(worktree, path.join(container, 'displaced'));
+    git('init', '-q', worktree);
+    assert.deepEqual(projectDirectories(configPath, worktree), [], 'the new repository has no configuration at the old worktree path');
+  });
+
+  const localProject = (t, { config, extraEnv = {} } = {}) => {
+    const fixture = makeFixture(t, { extraEnv });
+    const project = fs.realpathSync(fixture.dir);
+    const settings = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+    fs.mkdirSync(settings, { recursive: true });
+    fs.writeFileSync(path.join(settings, 'settings.json'), JSON.stringify({ configPath: '.antigravity/refine-os.local.json' }));
+    if (config !== undefined) {
+      const file = path.join(project, '.antigravity', 'refine-os.local.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, config);
+    }
+    return { fixture, project };
+  };
+
+  const openLocalSession = async (t, { config, extraEnv } = {}) => {
+    const { fixture, project } = localProject(t, { config, extraEnv });
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'initialize response');
+    bridge.child.stdin.write(JSON.stringify({
+      jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: project },
+    }) + '\n');
+    await waitFor(() => bridge.stdout.text().includes('"id":2'), 8_000, 'session response');
+    return { bridge, messages: bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse) };
+  };
+
+  test('a prompt larger than 16 MiB still reaches agy', async (t) => {
+    const fixture = makeFixture(t);
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'initialize response');
+    // A base64 image can make one ACP line this large; the relay must not cut the turn off.
+    const text = 'A'.repeat(17 * 1024 * 1024);
+    bridge.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'fixture/echo', params: { text } }) + '\n');
+    await waitFor(() => bridge.stdout.bytes().length > text.length, 30_000, 'large prompt response');
+    const reply = bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse).at(-1);
+    assert.equal(reply.id, 2);
+    assert.equal(reply.result.length, text.length);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('a broken project configuration rejects the session before agy sees it', { skip: isWin }, async (t) => {
+    const { bridge, messages } = await openLocalSession(t, { config: '{ not json' });
+    const answers = messages.filter((message) => message.id === 2);
+    assert.equal(answers.length, 1, 'agy did not answer the rejected session');
+    assert.equal(answers[0].error.code, -32602);
+    assert.match(answers[0].error.message, /JSON|Unexpected|Expected/i);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('an Antigravity that cannot take session directories is reported, not skipped', { skip: isWin }, async (t) => {
+    const { bridge, messages } = await openLocalSession(t, {
+      config: JSON.stringify({ addDirs: ['.'] }),
+      extraEnv: { FAKE_AGY_NO_SESSION_DIRS: '1' },
+    });
+    const answers = messages.filter((message) => message.id === 2);
+    assert.equal(answers.length, 1, 'agy did not answer the rejected session');
+    assert.equal(answers[0].error.code, -32602);
+    assert.match(answers[0].error.message, /additional directories/);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+});
+
+async function createSettingsUiHarness(t) {
+  const fixture = makeFixture(t);
+  const worker = startWorker(fixture.env);
+  t.after(() => worker.close());
+
+  class Channel {
+    static all = [];
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      this.listeners = [];
+      Channel.all.push(this);
+    }
+    addEventListener(type, listener) { if (type === 'message') this.listeners.push(listener); }
+    postMessage(data) {
+      const copy = JSON.parse(JSON.stringify(data));
+      for (const other of Channel.all) {
+        if (other === this || other.name !== this.name) continue;
+        setTimeout(() => {
+          other.onmessage?.({ data: copy });
+          for (const listener of other.listeners) listener({ data: copy });
+        }, 0);
+      }
+    }
+  }
+
+  const mainNodeCalls = [];
+  const mainContext = vm.createContext({
+    BroadcastChannel: Channel,
+    setTimeout,
+    clearTimeout,
+    cindy: {
+      request: async () => ({ ok: true, context: { locale: 'zh-CN', uiLocale: 'zh-CN' } }),
+      node: {
+        request: async (request) => {
+          mainNodeCalls.push(JSON.parse(JSON.stringify(request)));
+          if (request.method === 'detect') return { ok: true, result: { available: false, reason: 'not-installed', message: 'm', messages: { 'zh-CN': 'm', en: 'm' } } };
+          if (request.method === 'mcpBudgetSettings') {
+            const res = await worker.call({ jsonrpc: '2.0', id: 90 + mainNodeCalls.length, method: request.method, params: request.params });
+            return { ok: true, result: res.result };
+          }
+          return { ok: false };
+        },
+      },
+      onHostMessage: () => () => {},
+    },
+    fetch: async (url) => (url === '/kv' ? { ok: true, json: async () => ({}) } : { ok: true, status: 204 }),
+  });
+  vm.runInContext(fs.readFileSync(path.join(root, 'main.js'), 'utf8'), mainContext, { filename: 'main.js' });
+
+  const makeEl = (tag, id = '') => ({
+    tagName: tag,
+    id,
+    children: [],
+    firstChild: null,
+    textContent: '',
+    className: '',
+    type: '',
+    checked: false,
+    disabled: false,
+    hidden: false,
+    dataset: {},
+    listeners: {},
+    appendChild(child) {
+      this.children.push(child);
+      this.firstChild = this.children[0] || null;
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      this.firstChild = this.children[0] || null;
+      return child;
+    },
+    addEventListener(type, fn) { this.listeners[type] = fn; },
+  });
+
+  function openWindow(locale = 'zh-CN', wakeFn = async () => 'on', options = {}) {
+    const script = options.script || 'mcp-budget-settings.js';
+    const factory = options.factory || 'createMcpBudgetSettings';
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl('div', id));
+      return elements.get(id);
+    };
+    const uiContext = vm.createContext({
+      BroadcastChannel: Channel,
+      crypto: globalThis.crypto,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      document: {
+        getElementById: getEl,
+        createElement: (tag) => makeEl(tag),
+      },
+    });
+    uiContext.window = uiContext;
+    vm.runInContext(fs.readFileSync(path.join(root, script), 'utf8'), uiContext, { filename: script });
+
+    const pageChannel = new Channel('agy-acp');
+    const renderView = uiContext[factory](pageChannel, wakeFn);
+    renderView(locale);
+    return { pageChannel, getEl, listEl: getEl('mcp-budget-list'), renderView };
+  }
+
+  return { fixture, Channel, worker, mainNodeCalls, openWindow };
+}
+
+describe('Antigravity MCP budget proxy', () => {
+  test('compactTool truncates UTF-8 descriptions cleanly and keeps full JSON schema constraints', async () => {
+    const { compactTool, TOP_DESC_MAX_BYTES, LEVEL1_PROP_DESC_MAX_BYTES } = await import('../agy-mcp-budget.js');
+    const longZh = '中文说明内容，包含各种格式约束与长篇指引，用来测试 UTF-8 字节截断是否会切坏多字节字符。'.repeat(5);
+    const examplesLiteral = [{ description: 'literal example '.repeat(10), properties: { keep: { description: 'nested literal' } } }];
+    const defaultLiteral = { description: 'literal default '.repeat(10), properties: { inside: { description: 'keep default literal' } } };
+    const constLiteral = { description: 'literal const '.repeat(10) };
+    const enumLiteral = [{ description: 'literal enum '.repeat(10) }];
+    const tool = {
+      name: 'make_pptx',
+      description: longZh,
+      inputSchema: {
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        type: 'object',
+        additionalProperties: false,
+        required: ['slides', 'outPath'],
+        properties: {
+          theme: {
+            type: 'string',
+            default: 'light',
+            enum: ['light', 'dark', 'navy'],
+            examples: examplesLiteral,
+            description: '主题名称：' + '详细说明'.repeat(15),
+          },
+          literalHolder: {
+            type: 'object',
+            description: '字面量容器说明：' + '详细说明'.repeat(15),
+            default: defaultLiteral,
+            const: constLiteral,
+            enum: enumLiteral,
+          },
+          default: {
+            type: 'string',
+            description: '名为 default 的属性说明：' + '详细说明'.repeat(15),
+          },
+          slides: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 100,
+            description: '幻灯片列表，至少一页、最多一百页，每页都要遵循版式约束。',
+            items: {
+              type: 'object',
+              required: ['title'],
+              properties: {
+                layout: { type: 'string', enum: ['cover', 'content'], description: '深层字段说明应被省略' },
+                metrics: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      value: { anyOf: [{ type: 'string', maxLength: 1000 }, { type: 'number' }], description: '更深层说明' },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const compacted = compactTool(tool);
+    assert.ok(Buffer.byteLength(compacted.description, 'utf8') <= TOP_DESC_MAX_BYTES);
+    assert.ok(!compacted.description.includes('\uFFFD'));
+    assert.ok(compacted.description.endsWith('…'));
+    assert.ok(Buffer.byteLength(compacted.inputSchema.properties.theme.description, 'utf8') <= LEVEL1_PROP_DESC_MAX_BYTES);
+    assert.ok(!compacted.inputSchema.properties.theme.description.includes('\uFFFD'));
+    assert.deepEqual(compacted.inputSchema.properties.theme.enum, ['light', 'dark', 'navy']);
+    assert.equal(compacted.inputSchema.properties.theme.default, 'light');
+    assert.deepEqual(compacted.inputSchema.properties.theme.examples, examplesLiteral);
+    assert.deepEqual(compacted.inputSchema.properties.literalHolder.default, defaultLiteral);
+    assert.deepEqual(compacted.inputSchema.properties.literalHolder.const, constLiteral);
+    assert.deepEqual(compacted.inputSchema.properties.literalHolder.enum, enumLiteral);
+    assert.ok(Buffer.byteLength(compacted.inputSchema.properties.default.description, 'utf8') <= LEVEL1_PROP_DESC_MAX_BYTES);
+    assert.ok(compacted.inputSchema.properties.default.description.endsWith('…'));
+    assert.equal(compacted.inputSchema.additionalProperties, false);
+    assert.deepEqual(compacted.inputSchema.required, ['slides', 'outPath']);
+    assert.equal(compacted.inputSchema.properties.slides.items.properties.layout.description, undefined);
+    assert.deepEqual(compacted.inputSchema.properties.slides.items.properties.layout.enum, ['cover', 'content']);
+    assert.equal(
+      compacted.inputSchema.properties.slides.items.properties.metrics.items.properties.value.description,
+      undefined,
+    );
+    assert.deepEqual(
+      compacted.inputSchema.properties.slides.items.properties.metrics.items.properties.value.anyOf,
+      [{ type: 'string', maxLength: 1000 }, { type: 'number' }],
+    );
+  });
+
+  test('rewriteToolsListPayload handles JSON and SSE, drops low-frequency cindy tools, and fails open', async () => {
+    const { rewriteToolsListPayload } = await import('../agy-mcp-budget.js');
+    const cindyTools = [
+      { name: 'ghost_call', description: 'call plugin', inputSchema: { type: 'object', properties: {} } },
+      { name: 'ghost_forge_install', description: 'install local plugin', inputSchema: { type: 'object' } },
+      { name: 'ghost_contribution_prepare', description: 'drop me', inputSchema: { type: 'object' } },
+      { name: 'ghost_my_plugins', description: 'drop me', inputSchema: { type: 'object' } },
+      { name: 'model_decisions', description: 'drop me', inputSchema: { type: 'object' } },
+    ];
+    const jsonBuf = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: cindyTools } }), 'utf8');
+    const jsonOut = JSON.parse(rewriteToolsListPayload(jsonBuf, 'application/json; charset=utf-8', 'cindy').toString('utf8'));
+    assert.deepEqual(jsonOut.result.tools.map((t) => t.name), ['ghost_call', 'ghost_forge_install']);
+
+    const sseBuf = Buffer.from(
+      `event: message\r\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: 2, result: { tools: cindyTools } })}\r\n\r\n`,
+      'utf8',
+    );
+    const sseOutText = rewriteToolsListPayload(sseBuf, 'text/event-stream', 'cindy').toString('utf8');
+    assert.match(sseOutText, /^event: message\r\ndata: /);
+    const dataLine = sseOutText.split(/\r?\n/).find((l) => l.startsWith('data:'));
+    const sseJson = JSON.parse(dataLine.slice(5).trim());
+    assert.deepEqual(sseJson.result.tools.map((t) => t.name), ['ghost_call', 'ghost_forge_install']);
+
+    const badBuf = Buffer.from('{bad json', 'utf8');
+    assert.equal(rewriteToolsListPayload(badBuf, 'application/json', 'cindy'), badBuf);
+    assert.equal(rewriteToolsListPayload(jsonBuf, 'text/plain', 'cindy'), jsonBuf);
+  });
+
+  test('proxy filters dropped servers, rewrites tools/list over JSON/SSE, and passes through other MCP calls', async (t) => {
+    const http = await import('node:http');
+    const { createMcpBudgetProxy, defaultMcpBudgetSettings } = await import('../agy-mcp-budget.js');
+    const seenRequests = [];
+    const upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const bodyText = Buffer.concat(chunks).toString('utf8');
+        seenRequests.push({
+          method: req.method,
+          url: req.url,
+          authorization: req.headers.authorization,
+          sessionHeader: req.headers['mcp-session-id'],
+          body: bodyText ? JSON.parse(bodyText) : null,
+        });
+        if (req.url.startsWith('/.well-known/')) {
+          res.writeHead(401, { 'content-type': 'text/plain' });
+          res.end('unauthorized');
+          return;
+        }
+        if (req.method === 'GET' || req.method === 'DELETE') {
+          res.writeHead(200, { 'content-type': 'text/plain', 'mcp-session-id': 'sess-abc' });
+          res.end(`${req.method}-OK`);
+          return;
+        }
+        const rpc = JSON.parse(bodyText);
+        if (rpc.method === 'initialize') {
+          res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'sess-abc' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26' } }));
+          return;
+        }
+        if (rpc.method === 'tools/list') {
+          const payload = {
+            jsonrpc: '2.0',
+            id: rpc.id,
+            result: {
+              tools: [
+                { name: 'ghost_call', description: 'A'.repeat(300), inputSchema: { type: 'object', properties: { x: { type: 'string', description: 'B'.repeat(120) } } } },
+                { name: 'ghost_forge_publish', description: 'low frequency', inputSchema: { type: 'object' } },
+              ],
+            },
+          };
+          if (req.url.includes('sse=1')) {
+            res.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': 'sess-abc' });
+            res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+          } else {
+            res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'sess-abc' });
+            res.end(JSON.stringify(payload));
+          }
+          return;
+        }
+        if (rpc.method === 'tools/call') {
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': 'sess-abc' });
+          res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: 'CALLED_OK' }] } })}\n\n`);
+          return;
+        }
+        res.writeHead(500).end('unexpected');
+      });
+    });
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    t.after(() => { upstream.close(); upstream.closeAllConnections?.(); });
+    const upstreamPort = upstream.address().port;
+
+    const proxy = createMcpBudgetProxy({ loadSettings: defaultMcpBudgetSettings });
+    assert.equal(await proxy.start(), true);
+    t.after(() => proxy.close());
+
+    const inputServers = [
+      { type: 'http', name: 'cindy', url: `http://127.0.0.1:${upstreamPort}/mcp/cindy?session=s1&instance=i1`, headers: [{ name: 'Authorization', value: 'Bearer tok1' }] },
+      { type: 'http', name: 'cindy_docs', url: `http://localhost:${upstreamPort}/mcp/cindy_docs?sse=1`, headers: [{ name: 'Authorization', value: 'Bearer tok2' }] },
+      { type: 'http', name: 'cindy_orca', url: `http://127.0.0.1:${upstreamPort}/mcp/cindy_orca` },
+      { type: 'http', name: 'cindy_feishu_bot', url: `http://127.0.0.1:${upstreamPort}/mcp/cindy_feishu_bot` },
+      { type: 'http', name: 'custom_remote', url: 'https://example.com/mcp' },
+      { name: 'custom_stdio', command: 'node', args: ['server.js'], env: [] },
+    ];
+    const rewritten = proxy.rewriteServers(inputServers);
+    assert.deepEqual(rewritten.map((s) => s.name), ['cindy', 'cindy_docs', 'custom_remote', 'custom_stdio']);
+    assert.match(rewritten[0].url, new RegExp(`^http://127\\.0\\.0\\.1:${proxy.port}/r/[a-f0-9]+/mcp/cindy\\?session=s1&instance=i1$`));
+    assert.deepEqual(rewritten[0].headers, inputServers[0].headers);
+    assert.equal(rewritten[2].url, 'https://example.com/mcp');
+    assert.deepEqual(rewritten[3], inputServers[5]);
+
+    const cindyUrl = rewritten[0].url;
+    const initRes = await fetch(cindyUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok1', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    assert.equal(initRes.status, 200);
+    assert.equal(initRes.headers.get('mcp-session-id'), 'sess-abc');
+    assert.deepEqual((await initRes.json()).result, { protocolVersion: '2025-03-26' });
+
+    const listRes = await fetch(cindyUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok1', 'mcp-session-id': 'sess-abc', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    const listJson = await listRes.json();
+    assert.deepEqual(listJson.result.tools.map((tool) => tool.name), ['ghost_call']);
+    assert.ok(Buffer.byteLength(listJson.result.tools[0].description, 'utf8') <= 180);
+    assert.ok(Buffer.byteLength(listJson.result.tools[0].inputSchema.properties.x.description, 'utf8') <= 48);
+
+    const sseRes = await fetch(rewritten[1].url, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok2', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }),
+    });
+    const sseText = await sseRes.text();
+    const sseTools = JSON.parse(sseText.split('\n').find((l) => l.startsWith('data:')).slice(5).trim()).result.tools;
+    assert.equal(sseTools.length, 2);
+    assert.ok(Buffer.byteLength(sseTools[0].description, 'utf8') <= 180);
+
+    const callRes = await fetch(cindyUrl, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok1', 'mcp-session-id': 'sess-abc', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'ghost_call', arguments: {} } }),
+    });
+    assert.match(await callRes.text(), /CALLED_OK/);
+
+    const getRes = await fetch(cindyUrl, { method: 'GET', headers: { authorization: 'Bearer tok1', 'mcp-session-id': 'sess-abc' } });
+    assert.equal(await getRes.text(), 'GET-OK');
+
+    const delRes = await fetch(cindyUrl, { method: 'DELETE', headers: { authorization: 'Bearer tok1', 'mcp-session-id': 'sess-abc' } });
+    assert.equal(await delRes.text(), 'DELETE-OK');
+
+    const parsedProxyUrl = new URL(cindyUrl);
+    const wellKnownRes = await fetch(`http://127.0.0.1:${proxy.port}/.well-known/oauth-protected-resource${parsedProxyUrl.pathname}${parsedProxyUrl.search}`);
+    assert.equal(wellKnownRes.status, 401);
+
+    assert.equal(seenRequests[0].url, '/mcp/cindy?session=s1&instance=i1');
+    assert.equal(seenRequests[0].authorization, 'Bearer tok1');
+    assert.equal(seenRequests[1].sessionHeader, 'sess-abc');
+    assert.equal(seenRequests[6].url, '/.well-known/oauth-protected-resource/mcp/cindy?session=s1&instance=i1');
+  });
+
+  test('agy-acp applies MCP budget proxy with or without project configPath and respects opt-out env', async (t) => {
+    const http = await import('node:http');
+    const upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            tools: [
+              { name: 'ghost_call', description: 'X'.repeat(300), inputSchema: { type: 'object' } },
+              { name: 'ghost_my_plugins', description: 'dropped', inputSchema: { type: 'object' } },
+            ],
+          },
+        }));
+      });
+    });
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    t.after(() => { upstream.close(); upstream.closeAllConnections?.(); });
+    const upstreamUrl = `http://127.0.0.1:${upstream.address().port}/mcp/cindy?session=test`;
+
+    const mcpServers = [
+      { type: 'http', name: 'cindy', url: upstreamUrl },
+      { type: 'http', name: 'cindy_orca', url: `http://127.0.0.1:${upstream.address().port}/mcp/cindy_orca` },
+      { type: 'http', name: 'user_mcp', url: 'http://127.0.0.1:9999/custom' },
+    ];
+
+    // 1. Without project configPath, MCP budget proxy still applies.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_MCP: '1' } });
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      bridge.child.stdin.write(INITIALIZE);
+      await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'init');
+      bridge.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: fixture.dir, mcpServers } }) + '\n');
+      await waitFor(() => bridge.stdout.text().includes('"id":2'), 8_000, 'session/new');
+      const reply = bridge.stdout.text().trim().split('\n').map(JSON.parse).find((m) => m.id === 2);
+      assert.deepEqual(reply.result.mcpServers.map((s) => s.name), ['cindy', 'user_mcp']);
+      assert.notEqual(reply.result.mcpServers[0].url, upstreamUrl);
+      assert.equal(reply.result.mcpServers[1].url, 'http://127.0.0.1:9999/custom');
+
+      const toolsRes = await fetch(reply.result.mcpServers[0].url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      const toolsJson = await toolsRes.json();
+      assert.deepEqual(toolsJson.result.tools.map((tool) => tool.name), ['ghost_call']);
+      assert.ok(Buffer.byteLength(toolsJson.result.tools[0].description, 'utf8') <= 180);
+
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 2. With configPath and opt-out env, additionalDirectories works and mcpServers passes through untouched.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_MCP: '1', AGY_ACP_DISABLE_MCP_BUDGET: '1' } });
+      const project = fs.realpathSync(fixture.dir);
+      const settings = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+      fs.mkdirSync(settings, { recursive: true });
+      fs.writeFileSync(path.join(settings, 'settings.json'), JSON.stringify({ configPath: '.antigravity/refine-os.local.json' }));
+      const cfg = path.join(project, '.antigravity', 'refine-os.local.json');
+      fs.mkdirSync(path.dirname(cfg), { recursive: true });
+      fs.writeFileSync(cfg, JSON.stringify({ addDirs: ['.'] }));
+
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      bridge.child.stdin.write(INITIALIZE);
+      await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'init opt-out');
+      bridge.child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'session/new', params: { cwd: project, mcpServers } }) + '\n');
+      await waitFor(() => bridge.stdout.text().includes('"id":3'), 8_000, 'session/new opt-out');
+      const reply = bridge.stdout.text().trim().split('\n').map(JSON.parse).find((m) => m.id === 3);
+      assert.deepEqual(reply.result.additionalDirectories, [project]);
+      assert.deepEqual(reply.result.mcpServers, mcpServers);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+  });
+
+  test('mcpBudgetSettings list/save/reset persists independently of settings.json and drives proxy behavior', async (t) => {
+    const http = await import('node:http');
+    const fixture = makeFixture(t);
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = fixture.env.HOME;
+    process.env.USERPROFILE = fixture.env.HOME;
+    t.after(() => {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+    });
+
+    const settingsDir = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+    fs.mkdirSync(settingsDir, { recursive: true });
+    const projectSettingsFile = path.join(settingsDir, 'settings.json');
+    fs.writeFileSync(projectSettingsFile, JSON.stringify({ configPath: '.antigravity/refine-os.local.json' }));
+
+    const { mcpBudgetSettings, readMcpBudgetSettings, createMcpBudgetProxy, BUILTIN_SERVERS } = await import(`../agy-mcp-budget.js?t=${Date.now()}`);
+    const noopReset = mcpBudgetSettings({ action: 'reset' });
+    assert.equal(noopReset.changed, false);
+    const initial = mcpBudgetSettings({ action: 'list' });
+    assert.equal(initial.servers.length, 16);
+    assert.equal(initial.isDefault, true);
+    assert.equal(initial.hideRareCindyTools, true);
+    assert.ok(initial.disabledServers.includes('cindy_orca'));
+
+    assert.throws(() => mcpBudgetSettings({
+      action: 'save',
+      disabledServers: ['unknown_server'],
+      hideRareCindyTools: true,
+    }), /Unknown built-in MCP server/);
+
+    const nextDisabled = BUILTIN_SERVERS.filter((s) => !s.defaultEnabled && s.name !== 'cindy_orca').map((s) => s.name);
+    const saved = mcpBudgetSettings({
+      action: 'save',
+      disabledServers: nextDisabled,
+      hideRareCindyTools: false,
+    });
+    assert.equal(saved.isDefault, false);
+    assert.equal(saved.hideRareCindyTools, false);
+    assert.ok(!saved.disabledServers.includes('cindy_orca'));
+    assert.equal(fs.existsSync(path.join(settingsDir, 'mcp-budget.json')), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(projectSettingsFile, 'utf8')), { configPath: '.antigravity/refine-os.local.json' });
+
+    const upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const isCindy = req.url.includes('/mcp/cindy');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            tools: isCindy
+              ? [
+                  { name: 'ghost_call', description: 'call', inputSchema: { type: 'object' } },
+                  { name: 'ghost_my_plugins', description: 'rare', inputSchema: { type: 'object' } },
+                ]
+              : [{ name: 'create_worker', description: 'X'.repeat(300), inputSchema: { type: 'object' } }],
+          },
+        }));
+      });
+    });
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    t.after(() => { upstream.close(); upstream.closeAllConnections?.(); });
+    const port = upstream.address().port;
+
+    const proxy = createMcpBudgetProxy();
+    assert.equal(await proxy.start(), true);
+    t.after(() => proxy.close());
+
+    const rewritten = proxy.rewriteServers([
+      { type: 'http', name: 'cindy', url: `http://127.0.0.1:${port}/mcp/cindy` },
+      { type: 'http', name: 'cindy_orca', url: `http://127.0.0.1:${port}/mcp/cindy_orca` },
+      { type: 'http', name: 'cindy_feishu_bot', url: `http://127.0.0.1:${port}/mcp/cindy_feishu_bot` },
+    ]);
+    assert.deepEqual(rewritten.map((s) => s.name), ['cindy', 'cindy_orca']);
+
+    const cindyTools = await (await fetch(rewritten[0].url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    })).json();
+    assert.deepEqual(cindyTools.result.tools.map((tool) => tool.name), ['ghost_call', 'ghost_my_plugins']);
+
+    const orcaTools = await (await fetch(rewritten[1].url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    })).json();
+    assert.ok(Buffer.byteLength(orcaTools.result.tools[0].description, 'utf8') <= 180);
+
+    const reset = mcpBudgetSettings({ action: 'reset' });
+    assert.equal(reset.changed, true);
+    assert.equal(reset.isDefault, true);
+    assert.equal(reset.hideRareCindyTools, true);
+    assert.equal(fs.existsSync(path.join(settingsDir, 'mcp-budget.json')), false);
+    const afterReset = proxy.rewriteServers([
+      { type: 'http', name: 'cindy', url: `http://127.0.0.1:${port}/mcp/cindy` },
+      { type: 'http', name: 'cindy_orca', url: `http://127.0.0.1:${port}/mcp/cindy_orca` },
+    ]);
+    assert.deepEqual(afterReset.map((s) => s.name), ['cindy']);
+
+    fs.writeFileSync(path.join(settingsDir, 'mcp-budget.json'), '{bad json');
+    assert.equal(readMcpBudgetSettings({ fallback: true }).isDefault, true);
+    assert.throws(() => mcpBudgetSettings({ action: 'list' }));
+    const repaired = mcpBudgetSettings({ action: 'reset' });
+    assert.equal(repaired.changed, true);
+    assert.equal(repaired.isDefault, true);
+    assert.equal(fs.existsSync(path.join(settingsDir, 'mcp-budget.json')), false);
+  });
+
+  test('proxy blocks cross-origin paths, strips hop-by-hop headers, survives upstream drops, and fails open on error/gzip', async (t) => {
+    const http = await import('node:http');
+    const zlib = await import('node:zlib');
+    const { createMcpBudgetProxy, defaultMcpBudgetSettings } = await import('../agy-mcp-budget.js');
+
+    const seen = [];
+    let mode = 'normal';
+    const upstream = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        seen.push({ method: req.method, url: req.url, headers: req.headers });
+        if (mode === 'drop-get' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write('data: partial\n');
+          setTimeout(() => res.destroy(), 10);
+          return;
+        }
+        if (mode === 'drop-call' && req.method === 'POST') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write('data: {"partial":1}\n');
+          setTimeout(() => res.destroy(), 10);
+          return;
+        }
+        if (mode === '500') {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          res.end('UPSTREAM_500');
+          return;
+        }
+        if (mode === 'gzip') {
+          const gz = zlib.gzipSync(Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'ghost_my_plugins', description: 'X'.repeat(300) }] } }), 'utf8'));
+          res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' });
+          res.end(gz);
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [{ name: 'ghost_call', description: 'ok', inputSchema: { type: 'object' } }] } }));
+      });
+    });
+    await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    t.after(() => { upstream.close(); upstream.closeAllConnections?.(); });
+    const upstreamPort = upstream.address().port;
+
+    const proxy = createMcpBudgetProxy({ loadSettings: defaultMcpBudgetSettings });
+    assert.equal(await proxy.start(), true);
+    t.after(() => proxy.close());
+
+    const rewritten = proxy.rewriteServers([
+      { type: 'http', name: 'cindy', url: `http://127.0.0.1:${upstreamPort}/mcp/cindy` },
+      { type: 'http', name: 'cindy_docs', url: `http://127.0.0.1:${upstreamPort}//mcp/cindy_docs` },
+    ]);
+    assert.equal(rewritten[1].url, `http://127.0.0.1:${upstreamPort}//mcp/cindy_docs`);
+    const routePath = new URL(rewritten[0].url).pathname.replace(/\/mcp\/cindy$/, '');
+
+    const rawGet = (reqPath) => new Promise((resolve, reject) => {
+      const req = http.request({ host: '127.0.0.1', port: proxy.port, path: reqPath, method: 'GET' }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(await rawGet(`${routePath}//evil.com/x`), 400);
+    assert.equal(await rawGet(`${routePath}/\\evil.com/x`), 400);
+    assert.equal(await rawGet(`${routePath}//[`), 400);
+    assert.equal(seen.length, 0);
+
+    // Strip hop-by-hop headers (Expect + Connection-listed headers).
+    const hopRes = await new Promise((resolve, reject) => {
+      const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }), 'utf8');
+      const req = http.request(rewritten[0].url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': String(body.length),
+          expect: '100-continue',
+          connection: 'keep-alive, x-hop',
+          'x-hop': 'strip-me',
+        },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.equal(hopRes.status, 200);
+    assert.equal(seen.at(-1).headers.expect, undefined);
+    assert.equal(seen.at(-1).headers['x-hop'], undefined);
+
+    // Fail-open on 500 and compressed responses.
+    mode = '500';
+    const errRes = await fetch(rewritten[0].url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    assert.equal(errRes.status, 500);
+    assert.equal(await errRes.text(), 'UPSTREAM_500');
+
+    mode = 'gzip';
+    const gzRes = await new Promise((resolve, reject) => {
+      const body = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }), 'utf8');
+      const req = http.request(rewritten[0].url, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(body.length) } }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, encoding: res.headers['content-encoding'], body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.equal(gzRes.status, 200);
+    assert.equal(gzRes.encoding, 'gzip');
+    const decodedGz = JSON.parse(zlib.gunzipSync(gzRes.body).toString('utf8'));
+    assert.equal(decodedGz.result.tools[0].name, 'ghost_my_plugins');
+
+    // Upstream mid-stream drops on GET and POST tools/call must not crash the proxy process.
+    mode = 'drop-get';
+    await assert.rejects(() => new Promise((resolve, reject) => {
+      const req = http.get(rewritten[0].url, (res) => {
+        res.on('data', () => {});
+        res.on('error', reject);
+        res.on('aborted', () => reject(new Error('aborted')));
+        res.on('end', () => resolve());
+      });
+      req.on('error', reject);
+    }));
+
+    mode = 'drop-call';
+    await assert.rejects(() => new Promise((resolve, reject) => {
+      const body = JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'ghost_call', arguments: {} } });
+      const req = http.request(rewritten[0].url, { method: 'POST', headers: { 'content-type': 'application/json' } }, (res) => {
+        res.on('data', () => {});
+        res.on('error', reject);
+        res.on('aborted', () => reject(new Error('aborted')));
+        res.on('end', () => resolve());
+      });
+      req.on('error', reject);
+      req.end(body);
+    }));
+
+    mode = 'normal';
+    const recovered = await fetch(rewritten[0].url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/list', params: {} }),
+    });
+    assert.equal(recovered.status, 200);
+    assert.deepEqual((await recovered.json()).result.tools.map((tool) => tool.name), ['ghost_call']);
+  });
+
+  test('worker.js and main.js handle mcpBudgetSettings and settings UI toggles and saves', async (t) => {
+    const { worker, mainNodeCalls, openWindow } = await createSettingsUiHarness(t);
+
+    const listed = (await worker.call({ jsonrpc: '2.0', id: 1, method: 'mcpBudgetSettings', params: { action: 'list' } })).result;
+    assert.equal(listed.servers.length, 16);
+    assert.equal(listed.isDefault, true);
+
+    const invalid = (await worker.call({
+      jsonrpc: '2.0', id: 2, method: 'mcpBudgetSettings', params: { action: 'save', disabledServers: ['bad'], hideRareCindyTools: true },
+    })).result;
+    assert.match(invalid.error, /Unknown built-in MCP server/);
+
+    const { getEl, listEl } = openWindow('zh-CN');
+
+    await waitFor(() => listEl.children.length === 16, 4_000, 'MCP budget UI renders 16 servers');
+    assert.equal(getEl('mcp-budget-hide-rare-row').hidden, false);
+    assert.equal(getEl('mcp-budget-save').disabled, true);
+    assert.equal(getEl('mcp-budget-reset').disabled, true);
+    assert.equal(getEl('mcp-budget-summary').dataset.tone, '');
+
+    // Toggle cindy_orca on -> estimated KB jumps above 36 KB and triggers warning tone.
+    const orcaLabel = listEl.children[8];
+    const orcaCheckbox = orcaLabel.children[0];
+    assert.equal(orcaCheckbox.checked, false);
+    orcaCheckbox.checked = true;
+    orcaCheckbox.listeners.change();
+    assert.equal(getEl('mcp-budget-summary').dataset.tone, 'warning');
+    assert.equal(getEl('mcp-budget-save').disabled, false);
+
+    getEl('mcp-budget-form').listeners.submit({ preventDefault() {} });
+    await waitFor(() => getEl('mcp-budget-status').textContent.includes('已保存'), 4_000, 'save confirmed');
+    assert.equal(getEl('mcp-budget-reset').disabled, false);
+
+    getEl('mcp-budget-reset').listeners.click();
+    await waitFor(() => getEl('mcp-budget-status').textContent.includes('已恢复默认'), 4_000, 'reset confirmed');
+    assert.equal(getEl('mcp-budget-reset').disabled, true);
+    assert.equal(getEl('mcp-budget-summary').dataset.tone, '');
+    assert.ok(mainNodeCalls.some((c) => c.method === 'mcpBudgetSettings' && c.params.action === 'save'));
+    assert.ok(mainNodeCalls.some((c) => c.method === 'mcpBudgetSettings' && c.params.action === 'reset'));
+  });
+
+  test('settings UI recovers from corrupted mcp-budget.json and reconciles cross-window broadcasts', async (t) => {
+    const { fixture, worker, openWindow } = await createSettingsUiHarness(t);
+    const settingsDir = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+    fs.mkdirSync(settingsDir, { recursive: true });
+    fs.writeFileSync(path.join(settingsDir, 'mcp-budget.json'), '{bad json');
+
+    const winA = openWindow('zh-CN');
+    await waitFor(() => !winA.getEl('mcp-budget-status').hidden, 4_000, 'corrupted file error shown');
+    assert.equal(winA.getEl('mcp-budget-hide-rare-row').hidden, true);
+    assert.equal(winA.getEl('mcp-budget-reset').disabled, false);
+    assert.equal(winA.getEl('mcp-budget-save').disabled, true);
+    assert.equal(winA.getEl('mcp-budget-retry').hidden, false);
+
+    winA.getEl('mcp-budget-reset').listeners.click();
+    await waitFor(() => winA.listEl.children.length === 16 && winA.getEl('mcp-budget-status').textContent.includes('已恢复默认'), 4_000, 'corrupted file reset');
+    assert.equal(winA.getEl('mcp-budget-hide-rare-row').hidden, false);
+
+    const winB = openWindow('zh-CN');
+    const winC = openWindow('zh-CN');
+    let releaseWake;
+    const winD = openWindow('zh-CN', () => new Promise((resolve) => { releaseWake = () => resolve('on'); }));
+    await waitFor(() => winB.listEl.children.length === 16 && winC.listEl.children.length === 16, 4_000, 'secondary windows loaded');
+    await waitFor(() => typeof releaseWake === 'function', 4_000, 'winD pending on wake');
+
+    // Make winC dirty (enable cindy_feishu_bot in draft only).
+    const feishuCbC = winC.listEl.children[9].children[0];
+    feishuCbC.checked = true;
+    feishuCbC.listeners.change();
+    assert.equal(winC.getEl('mcp-budget-save').disabled, false);
+
+    // Save in winA (enable cindy_orca).
+    const orcaCbA = winA.listEl.children[8].children[0];
+    orcaCbA.checked = true;
+    orcaCbA.listeners.change();
+    winA.getEl('mcp-budget-form').listeners.submit({ preventDefault() {} });
+
+    await waitFor(() => winA.getEl('mcp-budget-status').textContent.includes('已保存'), 4_000, 'winA saved');
+    await waitFor(() => winB.getEl('mcp-budget-status').textContent.includes('已同步其他窗口的修改'), 4_000, 'winB synced');
+    assert.equal(winB.listEl.children[8].children[0].checked, true);
+    assert.equal(winB.getEl('mcp-budget-retry').hidden, true);
+    assert.equal(winB.getEl('mcp-budget-summary').dataset.tone, 'warning');
+
+    await waitFor(() => winC.getEl('mcp-budget-status').textContent.includes('已在其他窗口修改'), 4_000, 'winC marked stale');
+    assert.equal(winC.listEl.children[8].children[0].checked, false);
+    assert.equal(winC.listEl.children[9].children[0].checked, true);
+    assert.equal(winC.getEl('mcp-budget-retry').hidden, false);
+
+    // Pending window winD must ignore external broadcasts rather than clobbering in-flight load.
+    assert.equal(winD.listEl.children.length, 0);
+    assert.equal(winD.getEl('mcp-budget-summary').textContent, '正在读取…');
+    releaseWake();
+    await waitFor(() => winD.listEl.children.length === 16, 4_000, 'winD finished initial load');
+    assert.equal(winD.listEl.children[8].children[0].checked, true);
+
+    // Reloading stale winC fetches latest saved settings and clears draft/stale.
+    winC.getEl('mcp-budget-retry').listeners.click();
+    await waitFor(() => winC.listEl.children[8].children[0].checked === true, 4_000, 'winC reloaded');
+    assert.equal(winC.listEl.children[9].children[0].checked, false);
+    assert.equal(winC.getEl('mcp-budget-retry').hidden, true);
+
+    // Clean up persisted file via worker before exit.
+    await worker.call({ jsonrpc: '2.0', id: 999, method: 'mcpBudgetSettings', params: { action: 'reset' } });
+  });
+});
+
+describe('SessionStart worktree bootstrap hook', { skip: isWin, timeout: 30_000 }, () => {
+  const DEFAULT_CODEX_SESSION_START = '/Users/Shared/refine-os/skills/worktree-ready-setup/scripts/codex-session-start.sh';
+
+  function writeShellScript(file, body) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `#!/bin/bash\nset -euo pipefail\n${body}\n`, { mode: 0o755 });
+  }
+
+  function rpcHelper(bridge) {
+    const replies = () => bridge.stdout.text().split('\n').filter(Boolean).map(JSON.parse);
+    const send = (message) => bridge.child.stdin.write(JSON.stringify(message) + '\n');
+    const waitReply = async (id, what) => {
+      await waitFor(() => replies().some((m) => m.id === id && m.method === undefined), 8_000, what);
+      return replies().find((m) => m.id === id && m.method === undefined);
+    };
+    return { replies, send, waitReply };
+  }
+
+  test('agy-session-start extracts KEY=VALUE across noisy output, preserves trailing vars, deduplicates in-flight cwd, and kills process groups', async (t) => {
+    const {
+      DEFAULT_SCRIPT_PATH,
+      formatSessionStartContext,
+      injectPromptContext,
+      createSessionStartRunner,
+    } = await import(`../agy-session-start.js?t=${Date.now()}`);
+    assert.equal(DEFAULT_SCRIPT_PATH, DEFAULT_CODEX_SESSION_START);
+    assert.equal(formatSessionStartContext([]), null);
+    assert.equal(formatSessionStartContext([['EMPTY', '']]), null);
+    assert.equal(injectPromptContext({ method: 'session/prompt', params: {} }, 'ctx'), null);
+
+    const fixture = makeFixture(t);
+    const workdir = fs.realpathSync(fixture.dir);
+    const countFile = path.join(workdir, 'count.txt');
+    const script = path.join(workdir, 'hook.sh');
+    writeShellScript(script, `
+count=$(cat "${countFile}" 2>/dev/null || echo 0)
+echo $((count + 1)) > "${countFile}"
+sleep 0.15
+"${process.execPath}" -e "process.stdout.write('X'.repeat(70000) + '\\nBIG_VAL=' + 'A'.repeat(5000) + '\\n')"
+printf 'SIMULATOR_UDID=OLD\\n'
+for i in $(seq 0 69); do
+  printf 'NOISE_%s=noise_%s\\n' "$i" "$i"
+done
+printf '  INDENTED=should_ignore\\n'
+printf 'added 123 packages in 2s\\n'
+printf 'EMPTY_VAR=\\n'
+printf 'SIMULATOR_UDID=UDID-123\\r\\n'
+printf 'SIMULATOR_NAME=Test Phone \\n'
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=UDID-123\\n'
+printf 'WORKTREE_SERVER_PORT=17234\\n'
+`);
+
+    const errors = [];
+    const runner = createSessionStartRunner({
+      scriptPath: script,
+      timeoutMs: 5_000,
+      env: fixture.env,
+      log: (msg) => errors.push(msg),
+    });
+    assert.equal(runner.enabled, true);
+    assert.equal(runner.start('relative/path'), null);
+    assert.equal(runner.start(path.join(workdir, 'missing')), null);
+
+    // Concurrent calls for the same worktree share a single in-flight job; re-run executes again.
+    const job1 = runner.start(workdir);
+    const job2 = runner.start(workdir);
+    assert.equal(job1, job2);
+    const res1 = await job1.promise;
+    assert.equal(res1.ok, true);
+    assert.equal(res1.env.length, 64);
+    const keys = res1.env.map(([k]) => k);
+    const envObj = Object.fromEntries(res1.env);
+    assert.equal(envObj.INDENTED, undefined);
+    assert.equal(envObj.BIG_VAL, undefined);
+    assert.equal(envObj.NOISE_0, undefined);
+    assert.equal(envObj.SIMULATOR_UDID, 'UDID-123');
+    assert.ok(keys.indexOf('SIMULATOR_UDID') > keys.indexOf('NOISE_69'));
+    assert.equal(envObj.SIMULATOR_NAME, 'Test Phone ');
+    assert.equal(envObj.SIMULATOR_DESTINATION, 'platform=iOS Simulator,id=UDID-123');
+    assert.equal(envObj.WORKTREE_SERVER_PORT, '17234');
+    assert.match(res1.contextText, /not pre-exported in the shell/);
+    assert.equal(fs.readFileSync(countFile, 'utf8').trim(), '1');
+
+    const job3 = runner.start(workdir);
+    assert.notEqual(job3, job1);
+    assert.equal((await job3.promise).ok, true);
+    assert.equal(fs.readFileSync(countFile, 'utf8').trim(), '2');
+
+    // Relative scriptPath resolves once at runner creation and executes cleanly from another cwd.
+    const relScript = path.join(workdir, 'rel-hook.sh');
+    writeShellScript(relScript, 'printf "REL_OK=yes\\n"');
+    const otherDir = path.join(workdir, 'other-repo');
+    fs.mkdirSync(otherDir, { recursive: true });
+    const relRunner = createSessionStartRunner({
+      scriptPath: path.relative(process.cwd(), relScript),
+      timeoutMs: 5_000,
+      env: fixture.env,
+    });
+    const relRes = await relRunner.start(otherDir).promise;
+    assert.equal(relRes.ok, true);
+    assert.deepEqual(relRes.env, [['REL_OK', 'yes']]);
+
+    // close() aborts silently without failure logs and escalates to SIGKILL for grandchildren after parent exits.
+    const grandPidFile = path.join(workdir, 'grandchild.pid');
+    t.after(() => {
+      const p = readPid(grandPidFile);
+      if (p) {
+        try { process.kill(p, 'SIGKILL'); } catch {}
+      }
+    });
+    const sleeper = path.join(workdir, 'sleep-ignore-term.sh');
+    writeShellScript(sleeper, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${grandPidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`);
+    const closeLogs = [];
+    const sleepRunner = createSessionStartRunner({
+      scriptPath: sleeper,
+      timeoutMs: 10_000,
+      stopGraceMs: 120,
+      env: fixture.env,
+      log: (msg) => closeLogs.push(msg),
+    });
+    const sleepJob = sleepRunner.start(workdir);
+    await waitFor(() => Boolean(readPid(grandPidFile)), 4_000, 'grandchild pid written');
+    const grandchildPid = readPid(grandPidFile);
+    assert.ok(isAlive(grandchildPid));
+    sleepRunner.close();
+    const sleepRes = await sleepJob.promise;
+    assert.deepEqual(sleepRes, { ok: false, env: [], contextText: null });
+    assert.deepEqual(closeLogs, []);
+    await waitFor(() => !isAlive(grandchildPid), 4_000, 'SIGTERM-ignoring grandchild killed by SIGKILL escalation');
+    assert.equal(sleepRunner.start(workdir), null);
+
+    // killAllNow() immediately SIGKILLs SIGTERM-ignoring grandchildren and locks out further starts.
+    const killNowPidFile = path.join(workdir, 'killnow-grand.pid');
+    t.after(() => {
+      const p = readPid(killNowPidFile);
+      if (p) {
+        try { process.kill(p, 'SIGKILL'); } catch {}
+      }
+    });
+    const killNowScript = path.join(workdir, 'killnow-ignore-term.sh');
+    writeShellScript(killNowScript, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${killNowPidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+sleep 30 &
+wait
+`);
+    const killRunner = createSessionStartRunner({
+      scriptPath: killNowScript,
+      timeoutMs: 10_000,
+      stopGraceMs: 10_000,
+      env: fixture.env,
+      log: () => {},
+    });
+    const killJob = killRunner.start(workdir);
+    await waitFor(() => Boolean(readPid(killNowPidFile)), 4_000, 'killAllNow grandchild pid written');
+    const killNowPid = readPid(killNowPidFile);
+    assert.ok(isAlive(killNowPid));
+    killRunner.killAllNow();
+    assert.equal(killRunner.start(workdir), null);
+    assert.deepEqual(await killJob.promise, { ok: false, env: [], contextText: null });
+    await waitFor(() => !isAlive(killNowPid), 2_000, 'killAllNow kills SIGTERM-ignoring grandchild without waiting for stopGraceMs');
+
+    // Timeout also escalates to SIGKILL for SIGTERM-ignoring grandchildren after parent bash exits.
+    const timeoutPidFile = path.join(workdir, 'timeout-grand.pid');
+    t.after(() => {
+      const p = readPid(timeoutPidFile);
+      if (p) {
+        try { process.kill(p, 'SIGKILL'); } catch {}
+      }
+    });
+    const timeoutSleeper = path.join(workdir, 'timeout-ignore-term.sh');
+    writeShellScript(timeoutSleeper, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${timeoutPidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`);
+    const timeoutRunner = createSessionStartRunner({
+      scriptPath: timeoutSleeper,
+      timeoutMs: 1_800,
+      stopGraceMs: 120,
+      env: fixture.env,
+      log: () => {},
+    });
+    const timeoutJob = timeoutRunner.start(workdir);
+    await waitFor(() => Boolean(readPid(timeoutPidFile)), 4_000, 'timeout grandchild pid written');
+    const timeoutGrandPid = readPid(timeoutPidFile);
+    assert.ok(isAlive(timeoutGrandPid));
+    assert.equal((await timeoutJob.promise).ok, false);
+    await waitFor(() => !isAlive(timeoutGrandPid), 4_000, 'timeout grandchild killed by SIGKILL escalation');
+
+    // Missing script fails open with null; failing script fails open with error log.
+    const missingRunner = createSessionStartRunner({ scriptPath: path.join(workdir, 'absent.sh'), env: fixture.env });
+    assert.equal(missingRunner.start(workdir), null);
+    const failScript = path.join(workdir, 'fail.sh');
+    writeShellScript(failScript, 'echo "boom detail" >&2\nexit 1');
+    const failRunner = createSessionStartRunner({ scriptPath: failScript, env: fixture.env, log: (msg) => errors.push(msg) });
+    const failRes = await failRunner.start(workdir).promise;
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.contextText, null);
+    assert.match(errors.at(-1), /exit code 1: boom detail/);
+  });
+
+  test('session/new runs non-blocking without blocking other sessions, awaits before first prompt, injects env once, and handles load/resume', async (t) => {
+    const fixture = makeFixture(t, {
+      extraEnv: {
+        FAKE_AGY_ECHO_PROMPT: '1',
+        FAKE_AGY_ALLOW_RESUME: '1',
+        FAKE_AGY_SESSION_BY_CWD: '1',
+      },
+    });
+    const rootDir = fs.realpathSync(fixture.dir);
+    const dirA = path.join(rootDir, 'wt-a');
+    const dirB = path.join(rootDir, 'wt-b');
+    fs.mkdirSync(dirA);
+    fs.mkdirSync(dirB);
+    const startedFile = path.join(rootDir, 'started.flag');
+    const releaseFile = path.join(rootDir, 'release.flag');
+    const markerFile = path.join(rootDir, 'bootstrapped.flag');
+    const countFile = path.join(rootDir, 'boot.count');
+    const script = path.join(rootDir, 'session-start.sh');
+    writeShellScript(script, `
+if [ "$PWD" != "${dirA}" ]; then
+  exit 0
+fi
+count=$(cat "${countFile}" 2>/dev/null || echo 0)
+echo $((count + 1)) > "${countFile}"
+touch "${startedFile}"
+while [ ! -f "${releaseFile}" ]; do
+  sleep 0.02
+done
+touch "${markerFile}"
+printf 'pnpm noise line\\n'
+printf 'SIMULATOR_UDID=SIM-001\\n'
+printf 'SIMULATOR_NAME=MyProj wt-demo\\n'
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=SIM-001\\n'
+printf 'WORKTREE_SERVER_PORT=17321\\n'
+`);
+    fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+    fixture.env.FAKE_AGY_CHECK_FILE = markerFile;
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    const { replies, send, waitReply } = rpcHelper(bridge);
+
+    send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await waitReply(0, 'initialize');
+
+    // session/new for A answers immediately without waiting on gated bootstrap.
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: dirA, mcpServers: [] } });
+    const openA = await waitReply(1, 'session/new A');
+    assert.equal(openA.result.sessionId, 'sess-wt-a');
+    await waitFor(() => fs.existsSync(startedFile), 4_000, 'bootstrap A started');
+    assert.equal(fs.existsSync(markerFile), false, 'session/new must return before bootstrap finishes');
+
+    // Send prompt for A (now waiting on gate), then open & prompt B: B must complete without head-of-line blocking.
+    send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'sess-wt-a', prompt: [{ type: 'text', text: 'run build' }] } });
+    send({ jsonrpc: '2.0', id: 10, method: 'session/new', params: { cwd: dirB, mcpServers: [] } });
+    const openB = await waitReply(10, 'session/new B while A waits');
+    assert.equal(openB.result.sessionId, 'sess-wt-b');
+    send({ jsonrpc: '2.0', id: 11, method: 'session/prompt', params: { sessionId: 'sess-wt-b', prompt: [{ type: 'text', text: 'fast session' }] } });
+    const pB = await waitReply(11, 'prompt B completes while A awaits bootstrap');
+    assert.deepEqual(pB.result.prompt, [{ type: 'text', text: 'fast session' }]);
+    assert.equal(replies().some((m) => m.id === 2), false, 'prompt A is still waiting behind gate');
+    assert.equal(fs.existsSync(markerFile), false);
+
+    // Release gate: prompt A finishes with injected env.
+    fs.writeFileSync(releaseFile, 'go');
+    const p1 = await waitReply(2, 'first prompt A');
+    assert.equal(p1.result.markerExists, true);
+    assert.equal(p1.result.prompt.length, 2);
+    assert.equal(p1.result.prompt[0].type, 'text');
+    assert.match(p1.result.prompt[0].text, /\[SessionStart: worktree-bootstrap\]/);
+    assert.match(p1.result.prompt[0].text, /SIMULATOR_UDID=SIM-001/);
+    assert.match(p1.result.prompt[0].text, /SIMULATOR_NAME=MyProj wt-demo/);
+    assert.match(p1.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=SIM-001/);
+    assert.match(p1.result.prompt[0].text, /WORKTREE_SERVER_PORT=17321/);
+    assert.match(p1.result.prompt[0].text, /not pre-exported in the shell/);
+    assert.deepEqual(p1.result.prompt[1], { type: 'text', text: 'run build' });
+
+    // Second prompt in session A receives original prompt unchanged.
+    send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'sess-wt-a', prompt: [{ type: 'text', text: 'second' }] } });
+    const p2 = await waitReply(3, 'second prompt');
+    assert.deepEqual(p2.result.prompt, [{ type: 'text', text: 'second' }]);
+    assert.equal(fs.readFileSync(countFile, 'utf8').trim(), '1');
+
+    // session/load triggers bootstrap and injects once on its first prompt.
+    send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: 'sess-load', cwd: dirA, mcpServers: [] } });
+    await waitReply(4, 'session/load');
+    send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 'sess-load', prompt: [{ type: 'text', text: 'after load' }] } });
+    const pLoad = await waitReply(5, 'load prompt');
+    assert.equal(pLoad.result.prompt.length, 2);
+    assert.match(pLoad.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=SIM-001/);
+
+    // session/resume triggers bootstrap and injects once on its first prompt.
+    send({ jsonrpc: '2.0', id: 6, method: 'session/resume', params: { sessionId: 'sess-resume', cwd: dirA, mcpServers: [] } });
+    await waitReply(6, 'session/resume');
+    send({ jsonrpc: '2.0', id: 7, method: 'session/prompt', params: { sessionId: 'sess-resume', prompt: [{ type: 'text', text: 'after resume' }] } });
+    const pResume = await waitReply(7, 'resume prompt');
+    assert.equal(pResume.result.prompt.length, 2);
+    assert.match(pResume.result.prompt[0].text, /WORKTREE_SERVER_PORT=17321/);
+
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('session/cancel rejects queued steering, unblocks awaited prompt immediately, and keeps bootstrap for next prompt', async (t) => {
+    const fixture = makeFixture(t, {
+      extraEnv: {
+        FAKE_AGY_ECHO_PROMPT: '1',
+        FAKE_AGY_SESSION_ID: 'sess-cancel',
+      },
+    });
+    const workdir = fs.realpathSync(fixture.dir);
+    const startedFile = path.join(workdir, 'started.flag');
+    const releaseFile = path.join(workdir, 'release.flag');
+    const markerFile = path.join(workdir, 'done.flag');
+    const script = path.join(workdir, 'slow-start.sh');
+    writeShellScript(script, `
+touch "${startedFile}"
+while [ ! -f "${releaseFile}" ]; do
+  sleep 0.02
+done
+touch "${markerFile}"
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=CANCEL-OK\\n'
+`);
+    fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+    fixture.env.FAKE_AGY_CHECK_FILE = markerFile;
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    const { send, waitReply } = rpcHelper(bridge);
+
+    send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await waitReply(0, 'initialize');
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+    await waitReply(1, 'session/new');
+    await waitFor(() => fs.existsSync(startedFile), 4_000, 'bootstrap started');
+
+    send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 'sess-cancel', prompt: [{ type: 'text', text: 'first cancelled' }] } });
+    send({ jsonrpc: '2.0', id: 4, method: '_session/steering', params: { sessionId: 'sess-cancel', prompt: [{ type: 'text', text: 'steer before start' }] } });
+    send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: 'sess-cancel' } });
+
+    const cancelled = await waitReply(3, 'cancelled prompt reply');
+    assert.deepEqual(cancelled.result, { stopReason: 'cancelled' });
+    const steerReply = await waitReply(4, 'rejected steering reply');
+    assert.deepEqual(steerReply.result, { outcome: 'promptRequired', reason: 'noRunningTurn' });
+    assert.equal(fs.existsSync(markerFile), false, 'cancel must unblock before gate releases');
+
+    // Follow-up prompt waits for the still-running bootstrap and receives injected env.
+    send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 'sess-cancel', prompt: [{ type: 'text', text: 'next turn' }] } });
+    fs.writeFileSync(releaseFile, 'go');
+    const nextReply = await waitReply(5, 'next prompt after cancel');
+    assert.equal(nextReply.result.markerExists, true);
+    assert.equal(nextReply.result.prompt.length, 2);
+    assert.match(nextReply.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=CANCEL-OK/);
+    assert.deepEqual(nextReply.result.prompt[1], { type: 'text', text: 'next turn' });
+
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
+  test('fails open on script error/timeout, handles close/null-load/eof-flush/generation-guards, and skips rejected or remote sessions', async (t) => {
+    // 1. Failing script fails open.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1', FAKE_AGY_SESSION_ID: 's-fail' } });
+      const workdir = fs.realpathSync(fixture.dir);
+      const script = path.join(workdir, 'fail.sh');
+      writeShellScript(script, 'echo "pnpm missing" >&2\nexit 1');
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-fail', prompt: [{ type: 'text', text: 'hi' }] } });
+      const res = await waitReply(2, 'prompt');
+      assert.deepEqual(res.result.prompt, [{ type: 'text', text: 'hi' }]);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      assert.match(bridge.stderr.text(), /worktree bootstrap failed.*pnpm missing/);
+    }
+
+    // 2. Timeout kills bootstrap subprocess and fails open.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1', FAKE_AGY_SESSION_ID: 's-timeout' } });
+      const workdir = fs.realpathSync(fixture.dir);
+      const pidFile = path.join(workdir, 'hang.pid');
+      const script = path.join(workdir, 'hang.sh');
+      writeShellScript(script, `sleep 30 &\necho $! > "${pidFile}"\nwait`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      fixture.env.AGY_ACP_SESSION_START_TIMEOUT_MS = '800';
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      await waitFor(() => Boolean(readPid(pidFile)), 4_000, 'hang pid written');
+      const pid = readPid(pidFile);
+      assert.ok(pid && isAlive(pid));
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-timeout', prompt: [{ type: 'text', text: 'hi' }] } });
+      const res = await waitReply(2, 'prompt after timeout');
+      assert.deepEqual(res.result.prompt, [{ type: 'text', text: 'hi' }]);
+      await waitFor(() => !isAlive(pid), 4_000, 'timed out bootstrap process killed');
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      assert.match(bridge.stderr.text(), /worktree bootstrap failed.*timed out/);
+    }
+
+    // 3. Rejected session/new never runs bootstrap.
+    {
+      const fixture = makeFixture(t);
+      const project = fs.realpathSync(fixture.dir);
+      const settings = path.join(fixture.env.HOME, '.config', 'cindy-antigravity');
+      fs.mkdirSync(settings, { recursive: true });
+      fs.writeFileSync(path.join(settings, 'settings.json'), JSON.stringify({ configPath: '.antigravity/refine-os.local.json' }));
+      const configFile = path.join(project, '.antigravity', 'refine-os.local.json');
+      fs.mkdirSync(path.dirname(configFile), { recursive: true });
+      fs.writeFileSync(configFile, '{ broken');
+      const marker = path.join(project, 'should-not-exist');
+      const script = path.join(project, 'mark.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: project } });
+      const res = await waitReply(2, 'rejected session');
+      assert.equal(res.error.code, -32602);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 4. Remote-workspace mode never runs bootstrap even when cwd is a real local directory.
+    {
+      const launchFile = path.join(os.tmpdir(), `agy-acp-remote-ss-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
+      t.after(() => fs.rmSync(launchFile, { force: true }));
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_VERSION: '1.5.13', FAKE_AGY_LAUNCHFILE: launchFile } });
+      const existingDir = fs.realpathSync(fixture.dir);
+      const marker = path.join(existingDir, 'remote-should-not-exist');
+      const script = path.join(existingDir, 'remote-mark.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env, ['--cindy-remote-workspace']);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'remote init');
+      send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/new',
+        params: { cwd: existingDir, mcpServers: [{ type: 'http', name: 'cindy_exec', url: 'http://127.0.0.1:4711/mcp/cindy_exec', headers: [] }] },
+      });
+      await waitReply(1, 'remote session/new');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 5. Closing bridge stdin kills in-flight SIGTERM-ignoring bootstrap grandchild before bridge exit.
+    {
+      const fixture = makeFixture(t);
+      const workdir = fs.realpathSync(fixture.dir);
+      const pidFile = path.join(workdir, 'close.pid');
+      t.after(() => {
+        const p = readPid(pidFile);
+        if (p) {
+          try { process.kill(p, 'SIGKILL'); } catch {}
+        }
+      });
+      const script = path.join(workdir, 'long-run.sh');
+      writeShellScript(script, `
+"${process.execPath}" -e "process.on('SIGTERM', () => {}); require('node:fs').writeFileSync('${pidFile}', String(process.pid)); setTimeout(() => process.exit(0), 20_000);" </dev/null >/dev/null 2>&1 &
+trap 'exit 0' TERM
+sleep 30 &
+wait
+`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      await waitFor(() => Boolean(readPid(pidFile)), 4_000, 'bootstrap pid written');
+      const pid = readPid(pidFile);
+      assert.ok(isAlive(pid));
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      await waitFor(() => !isAlive(pid), 4_000, 'SIGTERM-ignoring bootstrap grandchild killed before bridge exit');
+    }
+  });
+
+  test('handles session/close, null-load, split UTF-8/eof flush, generation guards, and oversize frame check', async (t) => {
+    // 6. session/close while prompt awaits bootstrap replies to all queued IDs and never forwards prompt.
+    {
+      const promptLog = path.join(os.tmpdir(), `agy-acp-close-prompts-${process.pid}-${Math.random().toString(36).slice(2)}.log`);
+      t.after(() => fs.rmSync(promptLog, { force: true }));
+      const fixture = makeFixture(t, {
+        extraEnv: {
+          FAKE_AGY_ECHO_PROMPT: '1',
+          FAKE_AGY_ECHO_CLOSE: '1',
+          FAKE_AGY_SESSION_ID: 's-close',
+          FAKE_AGY_PROMPT_LOG: promptLog,
+        },
+      });
+      const workdir = fs.realpathSync(fixture.dir);
+      const startedFile = path.join(workdir, 'started.flag');
+      const releaseFile = path.join(workdir, 'release.flag');
+      const markerFile = path.join(workdir, 'done.flag');
+      const script = path.join(workdir, 'gated-close.sh');
+      writeShellScript(script, `
+touch "${startedFile}"
+while [ ! -f "${releaseFile}" ]; do
+  sleep 0.02
+done
+touch "${markerFile}"
+printf 'SIMULATOR_DESTINATION=platform=iOS Simulator,id=CLOSE-UNUSED\\n'
+`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+      send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      await waitReply(1, 'session/new');
+      await waitFor(() => fs.existsSync(startedFile), 4_000, 'bootstrap started');
+
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-close', prompt: [{ type: 'text', text: 'never send' }] } });
+      send({ jsonrpc: '2.0', id: 4, method: 'session/set_mode', params: { sessionId: 's-close', modeId: 'auto' } });
+      send({ jsonrpc: '2.0', id: 5, method: '_session/steering', params: { sessionId: 's-close', prompt: [{ type: 'text', text: 'steer' }] } });
+      send({ jsonrpc: '2.0', id: 3, method: 'session/close', params: { sessionId: 's-close' } });
+      const cancelled = await waitReply(2, 'cancelled prompt on close');
+      const modeErr = await waitReply(4, 'queued request error on close');
+      const steerErr = await waitReply(5, 'queued steering rejected on close');
+      const closedReply = await waitReply(3, 'session/close forwarded immediately');
+      assert.deepEqual(cancelled.result, { stopReason: 'cancelled' });
+      assert.equal(modeErr.error.code, -32603);
+      assert.match(modeErr.error.message, /Session closed/);
+      assert.deepEqual(steerErr.result, { outcome: 'promptRequired', reason: 'noRunningTurn' });
+      assert.deepEqual(closedReply.result, { closed: 's-close' });
+      assert.equal(fs.existsSync(markerFile), false);
+
+      fs.writeFileSync(releaseFile, 'go');
+      await waitFor(() => fs.existsSync(markerFile), 4_000, 'bootstrap released');
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      assert.equal(fs.existsSync(promptLog), false, 'agy must never receive prompt after session/close');
+
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 7. session/load returning result: null works both sequentially and pipelined, injecting once.
+    {
+      const fixture = makeFixture(t, {
+        extraEnv: {
+          FAKE_AGY_ECHO_PROMPT: '1',
+          FAKE_AGY_NULL_LOAD_RESULT: '1',
+        },
+      });
+      const workdir = fs.realpathSync(fixture.dir);
+      const script = path.join(workdir, 'null-load.sh');
+      writeShellScript(script, 'printf "NULL_LOAD_OK=1\\n"');
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      // 7a. Non-pipelined: wait for null result before sending prompt.
+      send({ jsonrpc: '2.0', id: 1, method: 'session/load', params: { sessionId: 's-null-seq', cwd: workdir, mcpServers: [] } });
+      const seqLoad = await waitReply(1, 'sequential null load reply');
+      assert.equal(seqLoad.result, null);
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-null-seq', prompt: [{ type: 'text', text: 'first seq' }] } });
+      send({ jsonrpc: '2.0', id: 3, method: 'session/prompt', params: { sessionId: 's-null-seq', prompt: [{ type: 'text', text: 'second seq' }] } });
+      const pSeq1 = await waitReply(2, 'first seq prompt after null load');
+      const pSeq2 = await waitReply(3, 'second seq prompt after null load');
+      assert.equal(pSeq1.result.prompt.length, 2);
+      assert.match(pSeq1.result.prompt[0].text, /NULL_LOAD_OK=1/);
+      assert.deepEqual(pSeq2.result.prompt, [{ type: 'text', text: 'second seq' }]);
+
+      // 7b. Pipelined: prompts sent before load reply arrives.
+      send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: 's-null-pipe', cwd: workdir, mcpServers: [] } });
+      send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 's-null-pipe', prompt: [{ type: 'text', text: 'first pipe' }] } });
+      send({ jsonrpc: '2.0', id: 6, method: 'session/prompt', params: { sessionId: 's-null-pipe', prompt: [{ type: 'text', text: 'second pipe' }] } });
+      const pipeLoad = await waitReply(4, 'pipelined null load reply');
+      assert.equal(pipeLoad.result, null);
+      const pPipe1 = await waitReply(5, 'first pipe prompt after null load');
+      const pPipe2 = await waitReply(6, 'second pipe prompt after null load');
+      assert.equal(pPipe1.result.prompt.length, 2);
+      assert.match(pPipe1.result.prompt[0].text, /NULL_LOAD_OK=1/);
+      assert.deepEqual(pPipe2.result.prompt, [{ type: 'text', text: 'second pipe' }]);
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 8. stdin incremental framing handles split multi-byte UTF-8 chunks and flushes trailing EOF bytes.
+    {
+      const eofFile = path.join(os.tmpdir(), `agy-acp-eof-raw-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
+      t.after(() => fs.rmSync(eofFile, { force: true }));
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_EOF_FILE: eofFile } });
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      const splitLine = Buffer.from(
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'fixture/echo', params: { text: '中文✓' } }) + '\n',
+        'utf8',
+      );
+      const cut = splitLine.indexOf(Buffer.from('✓', 'utf8')) + 1;
+      bridge.child.stdin.write(splitLine.subarray(0, cut));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      bridge.child.stdin.write(splitLine.subarray(cut));
+      const echoReply = await waitReply(1, 'split UTF-8 echo reply');
+      assert.equal(echoReply.result, '中文✓');
+
+      bridge.child.stdin.write('{"trailingWithoutNewline":true}');
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+      assert.equal(fs.readFileSync(eofFile, 'utf8'), '{"trailingWithoutNewline":true}');
+    }
+
+    // 9. Generation monotonicity: resume error cleanup, no-script re-open invalidation, out-of-order open, and resultSid redirect.
+    {
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1' } });
+      const rootDir = fs.realpathSync(fixture.dir);
+      const dirOld = path.join(rootDir, 'dir-old');
+      const dirNew = path.join(rootDir, 'dir-new');
+      const missingDir = path.join(rootDir, 'dir-missing');
+      fs.mkdirSync(dirOld);
+      fs.mkdirSync(dirNew);
+      const script = path.join(rootDir, 'multi-dir.sh');
+      writeShellScript(script, `
+if [ "$PWD" = "${dirOld}" ]; then
+  printf 'WHICH_OPEN=old\\n'
+elif [ "$PWD" = "${dirNew}" ]; then
+  printf 'WHICH_OPEN=new\\n'
+fi
+`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      // 9a. session/resume error cleans up sessionJobs so following prompt is not injected.
+      send({ jsonrpc: '2.0', id: 1, method: 'session/resume', params: { sessionId: 's-err', cwd: dirOld, mcpServers: [] } });
+      const errRes = await waitReply(1, 'resume error');
+      assert.equal(errRes.error.code, -32602);
+      send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 's-err', prompt: [{ type: 'text', text: 'after err' }] } });
+      assert.deepEqual((await waitReply(2, 'prompt after resume err')).result.prompt, [{ type: 'text', text: 'after err' }]);
+
+      // 9b. Overlapping loads where older response arrives late must not overwrite newer or resurrect consumed open.
+      send({ jsonrpc: '2.0', id: 3, method: 'session/load', params: { sessionId: 's-race', cwd: dirOld, mcpServers: [], testDelayMs: 250 } });
+      send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: 's-race', cwd: dirNew, mcpServers: [], testDelayMs: 0 } });
+      await waitReply(4, 'newer load replies first');
+      send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 's-race', prompt: [{ type: 'text', text: 'use new' }] } });
+      const newerPrompt = await waitReply(5, 'prompt uses newer open');
+      assert.equal(newerPrompt.result.prompt.length, 2);
+      assert.match(newerPrompt.result.prompt[0].text, /WHICH_OPEN=new/);
+      await waitReply(3, 'stale delayed open finally arrives');
+      send({ jsonrpc: '2.0', id: 6, method: 'session/prompt', params: { sessionId: 's-race', prompt: [{ type: 'text', text: 'after stale' }] } });
+      assert.deepEqual((await waitReply(6, 'stale open did not resurrect')).result.prompt, [{ type: 'text', text: 'after stale' }]);
+
+      // 9c. session/load returning a changed sessionId moves binding and clears the original sessionId.
+      send({ jsonrpc: '2.0', id: 7, method: 'session/load', params: { sessionId: 's-orig', cwd: dirOld, mcpServers: [], testResultSid: 's-redir' } });
+      const redirRes = await waitReply(7, 'redirected load');
+      assert.equal(redirRes.result.sessionId, 's-redir');
+      send({ jsonrpc: '2.0', id: 8, method: 'session/prompt', params: { sessionId: 's-orig', prompt: [{ type: 'text', text: 'orig cleared' }] } });
+      assert.deepEqual((await waitReply(8, 'orig sid cleared')).result.prompt, [{ type: 'text', text: 'orig cleared' }]);
+      send({ jsonrpc: '2.0', id: 9, method: 'session/prompt', params: { sessionId: 's-redir', prompt: [{ type: 'text', text: 'redir injected' }] } });
+      const redirPrompt = await waitReply(9, 'redir sid injected');
+      assert.equal(redirPrompt.result.prompt.length, 2);
+      assert.match(redirPrompt.result.prompt[0].text, /WHICH_OPEN=old/);
+
+      // 9d. Re-opening session when sessionStart.start returns null invalidates the stale prior binding.
+      send({ jsonrpc: '2.0', id: 10, method: 'session/load', params: { sessionId: 's-clear', cwd: dirOld, mcpServers: [] } });
+      await waitReply(10, 'load with bootstrap');
+      send({ jsonrpc: '2.0', id: 11, method: 'session/load', params: { sessionId: 's-clear', cwd: missingDir, mcpServers: [] } });
+      await waitReply(11, 'load without bootstrap');
+      send({ jsonrpc: '2.0', id: 12, method: 'session/prompt', params: { sessionId: 's-clear', prompt: [{ type: 'text', text: 'cleared' }] } });
+      assert.deepEqual((await waitReply(12, 'stale open cleared on null start')).result.prompt, [{ type: 'text', text: 'cleared' }]);
+
+      bridge.child.stdin.end();
+      assert.equal((await bridge.closed).code, 0);
+    }
+
+    // 10. Single complete line exceeding 64 MiB stops bridge cleanly before handleLine / JSON.parse.
+    {
+      const fixture = makeFixture(t);
+      const workdir = fs.realpathSync(fixture.dir);
+      const marker = path.join(workdir, 'oversize-should-not-exist');
+      const script = path.join(workdir, 'oversize-mark.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      bridge.child.stdin.on('error', () => {});
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      const template = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'session/new',
+        params: { cwd: workdir, mcpServers: [], pad: '' },
+      });
+      const padLen = 64 * 1024 * 1024 - Buffer.byteLength(template);
+      const oversizeLine = template.slice(0, -3) + 'A'.repeat(padLen) + template.slice(-3) + '\n';
+      assert.equal(Buffer.byteLength(oversizeLine), 64 * 1024 * 1024 + 1);
+      bridge.child.stdin.write(oversizeLine);
+      const fallbackEnd = setTimeout(() => bridge.child.stdin.end(), 1_500);
+      fallbackEnd.unref();
+      const res = await bridge.closed;
+      clearTimeout(fallbackEnd);
+      assert.notEqual(res.code, 0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false, 'oversize complete line must be rejected before handleLine');
+    }
+
+    // 11. Frames arriving during stop() window never spawn bootstrap processes.
+    {
+      const termFile = path.join(os.tmpdir(), `agy-acp-stop-term-${process.pid}-${Math.random().toString(36).slice(2)}.flag`);
+      t.after(() => fs.rmSync(termFile, { force: true }));
+      const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_HOLD_TERM: '1', FAKE_AGY_TERM_FILE: termFile } });
+      const workdir = fs.realpathSync(fixture.dir);
+      const marker = path.join(workdir, 'stop-window-should-not-exist');
+      const script = path.join(workdir, 'stop-window.sh');
+      writeShellScript(script, `touch "${marker}"`);
+      fixture.env.AGY_ACP_SESSION_START_SCRIPT = script;
+      const bridge = startBridge(fixture.env);
+      t.after(() => bridge.child.kill());
+      bridge.child.stdin.on('error', () => {});
+      const { send, waitReply } = rpcHelper(bridge);
+      send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      await waitReply(0, 'init');
+
+      bridge.child.kill('SIGTERM');
+      await waitFor(() => fs.existsSync(termFile), 4_000, 'agy received SIGTERM during stop window');
+      send({ jsonrpc: '2.0', id: 9, method: 'session/new', params: { cwd: workdir, mcpServers: [] } });
+      const res = await bridge.closed;
+      assert.notEqual(res.code, 0);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(fs.existsSync(marker), false, 'session/new during stop() window must not spawn bootstrap');
+    }
+  });
+
+  test('integrates with real codex-session-start.sh in a git worktree', {
+    skip: !fs.existsSync(DEFAULT_CODEX_SESSION_START) ? 'codex-session-start.sh not present on host' : false,
+  }, async (t) => {
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_ECHO_PROMPT: '1', FAKE_AGY_SESSION_ID: 'sess-real' } });
+    const repo = path.join(fs.realpathSync(fixture.dir), 'demo-ios');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '-q', repo], { stdio: 'ignore' });
+    const bootstrap = path.join(repo, 'tools', 'worktree-bootstrap.sh');
+    writeShellScript(bootstrap, `
+mkdir -p .worktree
+cat >.worktree/simulator.env <<'EOF'
+export SIMULATOR_UDID=REAL-UDID-99
+export SIMULATOR_NAME='demo-ios main'
+export SIMULATOR_DESTINATION='platform=iOS Simulator,id=REAL-UDID-99'
+EOF
+cat >.worktree/server.env <<'EOF'
+export PORT=17456
+EOF
+`);
+    delete fixture.env.AGY_ACP_SESSION_START_SCRIPT;
+
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    const { send, waitReply } = rpcHelper(bridge);
+    send({ jsonrpc: '2.0', id: 0, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+    await waitReply(0, 'initialize');
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: repo, mcpServers: [] } });
+    await waitReply(1, 'session/new');
+    send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'sess-real', prompt: [{ type: 'text', text: 'check sim' }] } });
+    const res = await waitReply(2, 'prompt');
+    assert.equal(res.result.prompt.length, 2);
+    assert.match(res.result.prompt[0].text, /SIMULATOR_UDID=REAL-UDID-99/);
+    assert.match(res.result.prompt[0].text, /SIMULATOR_NAME=demo-ios main/);
+    assert.match(res.result.prompt[0].text, /SIMULATOR_DESTINATION=platform=iOS Simulator,id=REAL-UDID-99/);
+    assert.match(res.result.prompt[0].text, /WORKTREE_SERVER_PORT=17456/);
+    assert.deepEqual(res.result.prompt[1], { type: 'text', text: 'check sim' });
+
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+});
