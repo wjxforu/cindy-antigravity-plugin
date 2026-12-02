@@ -10,6 +10,7 @@ const {
   isSessionOpen,
   normalizeMcpToolCall,
 } = require('./agy-mcp.js');
+const { attachReferencePricesToMessage } = require('./agy-reference-prices.js');
 
 function lineTransform(handle) {
   const decoder = new StringDecoder('utf8');
@@ -228,7 +229,8 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
     if (message.method) {
       const normalized = isAntigravity ? normalizeToolMessage(message) : undefined;
       if (normalized === null) return null;
-      const outgoing = normalized || message;
+      let outgoing = normalized || message;
+      if (isAntigravity) outgoing = attachReferencePricesToMessage(outgoing);
       if (errorRelay) {
         const action = errorRelay.notification(outgoing);
         if (action) {
@@ -238,7 +240,7 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
           if (action.hold) return null;
         }
       }
-      return normalized ? encode(normalized) : line;
+      return outgoing !== message ? encode(outgoing) : line;
     }
     if (message.id === undefined) return line;
     if (message.id === initializeId) {
@@ -268,12 +270,12 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
     const flushHeld = (item) => toClient.push(encode(item));
     if (handled.action === 'reply') {
       const classified = errorRelay ? errorRelay.response(handled.message, flushHeld) : handled.message;
-      return encode(classified);
+      const priced = isAntigravity ? attachReferencePricesToMessage(classified) : classified;
+      return encode(priced);
     }
-    if (errorRelay) {
-      const classified = errorRelay.response(message, flushHeld);
-      if (classified !== message) return encode(classified);
-    }
+    let outgoing = errorRelay ? errorRelay.response(message, flushHeld) : message;
+    if (isAntigravity) outgoing = attachReferencePricesToMessage(outgoing);
+    if (outgoing !== message) return encode(outgoing);
     return line;
   });
 

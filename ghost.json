@@ -3,8 +3,8 @@
   "id": "agy-acp",
   "name": "Antigravity",
   "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.7.6",
-  "releaseNotes": "修复远程/分享默认 Agent 模式下 PreToolUse hookMatcher 与 directMcpTool 将含连字符/点号 MCP server 名仅按替换下划线匹配、导致 agy 1.5.20 保留连字符的自定义 MCP（如 custom_my-tool）被误拦截的问题（同时放行与识别原始前缀、保留连字符前缀与全下划线规范化前缀）。",
+  "version": "0.7.7",
+  "releaseNotes": "为已知直选模型（Gemini 4 系列与 Claude 5.5/4.6 系列）补充官方标准参考单价 _meta.cindy.referencePrice，支持在 Cindy 用量统计中按请求报价计算 Antigravity 参考估值（不覆盖上游报价，Orchestrator 编排模式保持未报价）。",
   "minCindyVersion": "0.1.148",
   "icon": "icon.png",
   "locales": {

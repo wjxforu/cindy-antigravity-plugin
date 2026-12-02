@@ -115,6 +115,7 @@ const {
 const { createSteeringRelay } = require('./agy-steering.js');
 const { APP_DATA_DIR_NAME, appDataDirOf } = require('./agy-account-dir.js');
 const { accountErrorRelay, classifyAccountErrorResponse, isolationViolationLine } = require('./agy-account-errors.js');
+const { attachReferencePricesToMessage } = require('./agy-reference-prices.js');
 const { CLOSE_BUDGET_MS, warmMcpServers } = require('./mcp-warmup.js');
 
 const REMOTE_WORKSPACE_ARG = '--cindy-remote-workspace';
@@ -1050,7 +1051,8 @@ function startRemoteWorkspace(agyPath, host) {
         return;
       }
       const classified = errorRelay.response(message, (item) => toClient(item, agent.stdout));
-      if (classified !== message) toClient(classified, agent.stdout);
+      const outgoing = attachReferencePricesToMessage(classified);
+      if (outgoing !== message) toClient(outgoing, agent.stdout);
       else toClientLine(line, agent.stdout);
       sessionRequest = null;
       phase = 'session';
@@ -1062,12 +1064,12 @@ function startRemoteWorkspace(agyPath, host) {
       const handled = steering.handleAgentResponse(message);
       if (handled.action === 'drop') return;
       if (handled.action === 'reply') {
-        toClient(errorRelay.response(handled.message, flushHeld), agent.stdout);
+        toClient(attachReferencePricesToMessage(errorRelay.response(handled.message, flushHeld)), agent.stdout);
         return;
       }
-      const classified = errorRelay.response(message, flushHeld);
-      if (classified !== message) {
-        toClient(classified, agent.stdout);
+      const outgoing = attachReferencePricesToMessage(errorRelay.response(message, flushHeld));
+      if (outgoing !== message) {
+        toClient(outgoing, agent.stdout);
         return;
       }
       toClientLine(line, agent.stdout);
@@ -1098,12 +1100,17 @@ function startRemoteWorkspace(agyPath, host) {
     }
     if (!params || (!isPermission && !isToolUpdate)) {
       if (update) {
-        const action = errorRelay.notification(message);
+        const outgoing = attachReferencePricesToMessage(message);
+        const action = errorRelay.notification(outgoing);
         if (action) {
           if (action.flush) {
             for (const item of action.flush) toClient(item, agent.stdout);
           }
           if (action.hold) return;
+        }
+        if (outgoing !== message) {
+          toClient(outgoing, agent.stdout);
+          return;
         }
       }
       toClientLine(line, agent.stdout);
