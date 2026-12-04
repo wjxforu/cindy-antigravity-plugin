@@ -109,31 +109,35 @@ function mcpArguments(input) {
   return {};
 }
 
-function normalizeMcpServerName(server) {
-  return typeof server === 'string' ? server.replace(/[^A-Za-z0-9_]/g, '_') : '';
+function normalizedServerName(server) {
+  return server.replace(/[^A-Za-z0-9_]/g, '_');
 }
 
+// agy 1.5.20 preserves hyphens in direct tool names. Older spellings use underscores.
 function mcpToolPrefixes(server) {
   if (typeof server !== 'string' || !server) return [];
-  return [...new Set([
-    `mcp_${server}_`,
-    `mcp_${server.replace(/[^A-Za-z0-9_-]/g, '_')}_`,
-    `mcp_${normalizeMcpServerName(server)}_`,
-  ])];
+  const normalized = normalizedServerName(server);
+  const withHyphens = server.replace(/[^A-Za-z0-9_-]/g, '_');
+  const prefix = `mcp_${normalized}_`;
+  return withHyphens === normalized ? [prefix] : [prefix, `mcp_${withHyphens}_`];
 }
 
 /** Use the longest matching server name because server names can themselves contain underscores. */
 function directMcpTool(name, serverNames) {
   if (typeof name !== 'string' || !name.startsWith('mcp_')) return null;
   let found = null;
+  let ambiguous = false;
   for (const server of serverNames) {
-    for (const prefix of mcpToolPrefixes(server)) {
-      if (name.startsWith(prefix) && name.length > prefix.length && (!found || server.length > found.server.length)) {
-        found = { server, tool: name.slice(prefix.length) };
-      }
+    const prefix = mcpToolPrefixes(server).find((candidate) => name.startsWith(candidate) && name.length > candidate.length);
+    if (!prefix) continue;
+    if (!found || server.length > found.server.length) {
+      found = { server, tool: name.slice(prefix.length) };
+      ambiguous = false;
+    } else if (server.length === found.server.length && server !== found.server) {
+      ambiguous = true;
     }
   }
-  return found;
+  return ambiguous ? null : found;
 }
 
 /** Normalize agy's direct and nested MCP calls. Keep their identity on updates that omit it. */
@@ -180,6 +184,6 @@ module.exports = {
   isObject,
   isSessionOpen,
   mcpToolPrefixes,
-  normalizeMcpServerName,
+  normalizedServerName,
   normalizeMcpToolCall,
 };

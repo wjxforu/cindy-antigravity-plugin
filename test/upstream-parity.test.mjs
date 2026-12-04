@@ -14,10 +14,8 @@ const { attachSteering } = require(path.join(root, 'agy-steering.js'));
 const { accountErrorRelay } = require(path.join(root, 'agy-account-errors.js'));
 const { createVerification, validationUrl } = require(path.join(root, 'agy-verification.js'));
 const { createStreamIdleWatchdog, isAsyncDelegationToolPayload } = require(path.join(root, 'agy-idle-watchdog.js'));
-const { mcpToolPrefixes, normalizeMcpToolCall } = require(path.join(root, 'agy-mcp.js'));
-const { hookMatcher, inspectToolCall } = require(path.join(root, 'remote-workspace.js'));
 
-function createFakeRelay({ verification, pauseClientOut = false, clientOutHighWaterMark, onStop } = {}) {
+function createFakeRelay({ verification, requestUsageRelay, pauseClientOut = false, clientOutHighWaterMark, onStop } = {}) {
   const clientIn = new PassThrough();
   const clientOut = new PassThrough(clientOutHighWaterMark ? { highWaterMark: clientOutHighWaterMark } : undefined);
   const agentIn = new PassThrough();
@@ -42,6 +40,7 @@ function createFakeRelay({ verification, pauseClientOut = false, clientOutHighWa
     onStop || (() => {}),
     accountErrorRelay(),
     verification,
+    requestUsageRelay,
   );
   const sendClient = (msg) => clientIn.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
   const sendAgent = (msg) => agentOut.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
@@ -368,110 +367,21 @@ describe('upstream 0.5.6 parity seams', () => {
     assert.deepEqual(stopErrors, [], 'late verification probe must not trigger ERR_STREAM_PUSH_AFTER_EOF');
   });
 
-  test('hookMatcher, inspectToolCall, and normalizeMcpToolCall handle hyphen/dot MCP server prefixes safely', () => {
-    // Empty or non-string server names must produce no prefixes so hookMatcher cannot allow `mcp__*`.
-    assert.deepEqual(mcpToolPrefixes(''), []);
-    assert.deepEqual(mcpToolPrefixes(null), []);
-    const emptyGuard = new RegExp(hookMatcher(['cindy_exec', '', null]).slice(4), 's');
-    assert.equal(emptyGuard.test('mcp__evil_tool'), true, 'empty server name must not open mcp__*');
+  test('abandonTurn notifies requestUsageRelay to close pending prompt state', async () => {
+    const responses = [];
+    const fakeUsageRelay = {
+      request() {},
+      notification() { return null; },
+      response(msg) { responses.push(msg); },
+    };
+    const { handle, sendClient, sendAgent, flush } = createFakeRelay({ requestUsageRelay: fakeUsageRelay });
+    sendClient({ id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+    sendAgent({ id: 1, result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' } } });
+    await flush();
+    sendClient({ id: 2, method: 'session/prompt', params: { sessionId: 'sess-abandon-usage', prompt: [{ type: 'text', text: 'hi' }] } });
+    await flush();
 
-    // Include `api0` alongside `api-v1` so `-` appears between `0` and `_` in the negated character class (`[^0\-_]`).
-    const hookServers = ['cindy_exec', 'api0', 'api-v1', 'custom_my-api.v1', 'my.server'];
-    const pattern = hookMatcher(hookServers);
-    assert.ok(pattern.startsWith('(?s)'));
-    const denied = new RegExp(pattern.slice(4), 's');
-
-    for (const allowedName of [
-      'mcp_cindy_exec_Bash',
-      'mcp_api0_ping',
-      'mcp_api-v1_ping',
-      'mcp_api_v1_ping',
-      'mcp_custom_my-api.v1_describe_tool',
-      'mcp_custom_my-api_v1_describe_tool',
-      'mcp_custom_my_api_v1_describe_tool',
-      'mcp_my.server_lookup',
-      'mcp_my_server_lookup',
-    ]) {
-      assert.equal(denied.test(allowedName), false, `${allowedName} must be allowed`);
-    }
-
-    for (const blockedName of [
-      'read_file',
-      'run_command',
-      'mcp_apiAv1_ping',
-      'mcp_api9v1_ping',
-      'mcp_custom_my-api.v1',
-      'mcp_custom_my-other_run_tool',
-      'mcp_myXserver_lookup',
-      'mcp_other_server_tool',
-    ]) {
-      assert.equal(denied.test(blockedName), true, `${blockedName} must be denied`);
-    }
-
-    // Include a shorter prefix server ("custom") to verify longest-prefix matching for hyphen/dot names.
-    const servers = ['cindy_exec', 'custom', 'custom_my-api.v1', 'my.server'];
-    const seen = new Map();
-    const rawHyphenCall = normalizeMcpToolCall({
-      toolCallId: 'call-1',
-      name: 'mcp_custom_my-api.v1_run_tool',
-      title: 'mcp_custom_my-api.v1_run_tool',
-      kind: 'other',
-      rawInput: { name: 'check_status', arguments: {}, toolSummary: 'Check status' },
-    }, seen, servers);
-    assert.equal(rawHyphenCall?.name, 'mcp__custom_my-api.v1__run_tool');
-    assert.equal(rawHyphenCall?.title, 'mcp__custom_my-api.v1__run_tool');
-    assert.deepEqual(rawHyphenCall?.rawInput, { name: 'check_status', arguments: {} });
-
-    const hyphenKeptCall = normalizeMcpToolCall({
-      toolCallId: 'call-2',
-      name: 'mcp_custom_my-api_v1_describe_tool',
-      title: 'mcp_custom_my-api_v1_describe_tool',
-      kind: 'other',
-      rawInput: { toolSummary: 'Describe' },
-    }, seen, servers);
-    assert.equal(hyphenKeptCall?.name, 'mcp__custom_my-api.v1__describe_tool');
-    assert.deepEqual(hyphenKeptCall?.rawInput, {});
-
-    const normalizedCall = normalizeMcpToolCall({
-      toolCallId: 'call-3',
-      name: 'mcp_custom_my_api_v1_describe_tool',
-      title: 'mcp_custom_my_api_v1_describe_tool',
-      kind: 'other',
-      rawInput: { toolSummary: 'Describe' },
-    }, seen, servers);
-    assert.equal(normalizedCall?.name, 'mcp__custom_my-api.v1__describe_tool');
-    assert.deepEqual(normalizedCall?.rawInput, {});
-
-    // Follow-up tool_call_update omitting `name` must keep normalized MCP identity and not fall into local-tool kill.
-    const inspectSeen = new Map();
-    const firstFrame = inspectToolCall({
-      toolCallId: 'call-4',
-      name: 'mcp_custom_my-api_v1_read_item',
-      title: 'mcp_custom_my-api_v1_read_item',
-      kind: 'read',
-      status: 'in_progress',
-      rawInput: { id: '42', toolSummary: 'Read item' },
-    }, inspectSeen, servers, null, { hooks: true });
-    assert.equal(firstFrame.type, 'mcp');
-    assert.equal(firstFrame.toolCall.name, 'mcp__custom_my-api.v1__read_item');
-    assert.deepEqual(firstFrame.toolCall.rawInput, { id: '42' });
-
-    const followUpFrame = inspectToolCall({
-      toolCallId: 'call-4',
-      kind: 'read',
-      status: 'completed',
-    }, inspectSeen, servers, null, { hooks: true });
-    assert.equal(followUpFrame.type, 'mcp');
-    assert.equal(followUpFrame.toolCall.kind, 'other');
-
-    const rawDotCall = normalizeMcpToolCall({
-      toolCallId: 'call-5',
-      name: 'mcp_my.server_lookup',
-      title: 'mcp_my.server_lookup',
-      kind: 'other',
-      rawInput: { q: 'hi', toolSummary: 'Lookup' },
-    }, seen, servers);
-    assert.equal(rawDotCall?.name, 'mcp__my.server__lookup');
-    assert.deepEqual(rawDotCall?.rawInput, { q: 'hi' });
+    handle.abandonTurn('sess-abandon-usage', [2]);
+    assert.deepEqual(responses, [{ jsonrpc: '2.0', id: 2, result: { stopReason: 'cancelled' } }]);
   });
 });

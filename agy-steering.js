@@ -170,7 +170,7 @@ function createSteeringRelay() {
   };
 }
 
-function attachSteering(input, output, child, stop, errorRelay, verification) {
+function attachSteering(input, output, child, stop, errorRelay, verification, requestUsageRelay) {
   const steering = createSteeringRelay();
   const openingSessions = new Map();
   const mcpSessions = new Map();
@@ -180,7 +180,7 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
 
   function abandonTurn(sessionId, extraIds = []) {
     const ids = steering.abandonTurn(sessionId);
-    if (errorRelay) {
+    if (errorRelay || requestUsageRelay) {
       const allIds = new Set(ids);
       if (Array.isArray(extraIds)) {
         for (const id of extraIds) {
@@ -193,7 +193,9 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
         }
       };
       for (const id of allIds) {
-        errorRelay.response({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } }, flushHeld);
+        const cancelled = { jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } };
+        if (requestUsageRelay) requestUsageRelay.response(cancelled);
+        if (errorRelay) errorRelay.response(cancelled, flushHeld);
       }
     }
     return ids;
@@ -240,6 +242,15 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
           if (action.hold) return null;
         }
       }
+      if (isAntigravity && requestUsageRelay) {
+        const enriched = requestUsageRelay.notification(outgoing);
+        if (enriched) {
+          if (enriched.before) {
+            for (const item of enriched.before) toClient.push(encode(item));
+          }
+          return encode(enriched.message);
+        }
+      }
       return outgoing !== message ? encode(outgoing) : line;
     }
     if (message.id === undefined) return line;
@@ -269,10 +280,12 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
     if (handled.action === 'drop') return null;
     const flushHeld = (item) => toClient.push(encode(item));
     if (handled.action === 'reply') {
+      if (requestUsageRelay) requestUsageRelay.response(handled.message);
       const classified = errorRelay ? errorRelay.response(handled.message, flushHeld) : handled.message;
       const priced = isAntigravity ? attachReferencePricesToMessage(classified) : classified;
       return encode(priced);
     }
+    if (requestUsageRelay) requestUsageRelay.response(message);
     let outgoing = errorRelay ? errorRelay.response(message, flushHeld) : message;
     if (isAntigravity) outgoing = attachReferencePricesToMessage(outgoing);
     if (outgoing !== message) return encode(outgoing);
@@ -293,6 +306,7 @@ function attachSteering(input, output, child, stop, errorRelay, verification) {
       return null;
     }
     if (errorRelay) errorRelay.request(message);
+    if (requestUsageRelay) requestUsageRelay.request(message);
     if (message.method === 'initialize') {
       initializeId = message.id;
       elicitationForm = clientSupportsElicitationForm(params);

@@ -24,6 +24,7 @@ const { PassThrough } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
 const { createVerification } = require('./agy-verification.js');
 const { attachSteering, lineTransform } = require('./agy-steering.js');
+const { createRequestUsageRelay } = require('./agy-request-usage.js');
 const {
   ACCOUNT_DIR_EXIT_CODE,
   accountDirProblem,
@@ -584,6 +585,7 @@ async function run(agyPath, options) {
       } : {}),
     }),
     verification,
+    createRequestUsageRelay(options && options.accountDir ? { accountDir: options.accountDir } : undefined),
   );
   detachSteering = steeringAttachment.detach;
   stdoutRelay = steeringAttachment.relay;
