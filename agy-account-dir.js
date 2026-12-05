@@ -20,6 +20,7 @@
  */
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const ACCOUNT_DIR_ARG = '--cindy-account-dir';
@@ -143,6 +144,74 @@ function ensureAccountSubdirs(accountDir) {
   fs.mkdirSync(appDataDirOf(accountDir), { recursive: true, mode: 0o700 });
 }
 
+function isManagedHooksLink(target, source) {
+  try {
+    const stat = fs.lstatSync(target);
+    return stat.isSymbolicLink() && fs.readlinkSync(target) === source;
+  } catch (error) {
+    if (error && (error.code === 'ENOENT' || error.code === 'EINVAL')) return false;
+    throw error;
+  }
+}
+
+/**
+ * Mirrors the user's global `~/.gemini/config/hooks.json` into an isolated account's
+ * `.gemini/config/hooks.json` via symlink for local tasks, without overwriting a
+ * per-account regular file or custom symlink.
+ */
+function syncGlobalHooks(accountDir, options) {
+  const platform = (options && options.platform) || process.platform;
+  if (platform === 'win32') return { status: 'unsupported' };
+  const p = pathLib({ platform });
+  const home = (options && options.homeDir) || os.homedir();
+  if (typeof home !== 'string' || !p.isAbsolute(home)) return { status: 'absent' };
+  const source = p.join(home, '.gemini', 'config', 'hooks.json');
+  const configDir = p.join(geminiDirOf(accountDir, { platform }), 'config');
+  const target = p.join(configDir, 'hooks.json');
+
+  let sourceIsFile = false;
+  try {
+    sourceIsFile = fs.statSync(source).isFile();
+  } catch (error) {
+    if (!error || (error.code !== 'ENOENT' && error.code !== 'ELOOP' && error.code !== 'ENOTDIR')) throw error;
+  }
+
+  let targetStat = null;
+  try {
+    targetStat = fs.lstatSync(target);
+  } catch (error) {
+    if (!error || error.code !== 'ENOENT') throw error;
+  }
+
+  if (!sourceIsFile) {
+    if (targetStat && isManagedHooksLink(target, source)) {
+      try {
+        fs.unlinkSync(target);
+        return { status: 'removed' };
+      } catch (error) {
+        if (error && error.code === 'ENOENT') return { status: 'absent' };
+        throw error;
+      }
+    }
+    return { status: 'absent' };
+  }
+
+  if (targetStat) {
+    return isManagedHooksLink(target, source) ? { status: 'unchanged' } : { status: 'preserved' };
+  }
+
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  try {
+    fs.symlinkSync(source, target);
+    return { status: 'linked' };
+  } catch (error) {
+    if (error && error.code === 'EEXIST') {
+      return isManagedHooksLink(target, source) ? { status: 'unchanged' } : { status: 'preserved' };
+    }
+    throw error;
+  }
+}
+
 function isNonStoreAppDataName(name) {
   const lower = name.toLowerCase();
   return NON_STORE_APPDATA_NAMES.has(lower)
@@ -222,4 +291,5 @@ module.exports = {
   markIsolationUnverified,
   parseAccountDirArg,
   snapshotIsolatedStoreFiles,
+  syncGlobalHooks,
 };

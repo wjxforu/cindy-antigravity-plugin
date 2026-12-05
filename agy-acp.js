@@ -30,6 +30,7 @@ const {
   accountDirProblem,
   ensureAccountSubdirs,
   parseAccountDirArg,
+  syncGlobalHooks,
 } = require('./agy-account-dir.js');
 const { accountErrorRelay, isolationViolationLine } = require('./agy-account-errors.js');
 const { isSessionOpen } = require('./agy-mcp.js');
@@ -91,7 +92,15 @@ async function run(agyPath, options) {
     return;
   }
 
-  const { readConfigPath, projectDirectories } = require('./project-directories.js');
+  if (options && options.accountDir) {
+    try {
+      syncGlobalHooks(options.accountDir);
+    } catch (error) {
+      process.stderr.write(`[agy-acp] Ignoring global hooks sync error: ${describe(error)}\n`);
+    }
+  }
+
+  const { readConfigPath, projectDirectories, worktreeGitCommonDir } = require('./project-directories.js');
   let configPath;
   try {
     configPath = readConfigPath();
@@ -300,12 +309,11 @@ async function run(agyPath, options) {
     replyJson({ jsonrpc: '2.0', id, error: { code: -32602, message } });
   }
 
-  // Cindy -> agy. Rewrites session-open frames (project directories and MCP budgets), starts
-  // local SessionStart bootstrap in parallel, and injects bootstrap context ahead of the first prompt.
-  let input = process.stdin;
-  if (configPath || !disabledBudget || sessionStart.enabled || idleWatchdog.enabled) {
-    const inputStream = new PassThrough();
-    input = inputStream;
+  // Cindy -> agy. Rewrites session-open frames (project directories, linked-worktree .git,
+  // and MCP budgets), starts local SessionStart bootstrap in parallel, and injects bootstrap context ahead of the first prompt.
+  const inputStream = new PassThrough();
+  const input = inputStream;
+  {
     input.on('error', () => stop('SIGTERM'));
 
     const waitingBySession = new Map();
@@ -468,25 +476,28 @@ async function run(agyPath, options) {
         return;
       }
       let nextParams = null;
+      let directories = [];
       if (configPath) {
-        let directories;
         try {
           directories = projectDirectories(configPath, request.params?.cwd);
         } catch (error) {
           reject(request.id, describe(error));
           return;
         }
-        if (directories.length) {
-          if (!sessionCapabilities || !('additionalDirectories' in sessionCapabilities)) {
-            reject(request.id, 'This Antigravity version does not accept additional directories; update the Antigravity CLI to open this project.');
-            return;
-          }
-          const existing = Array.isArray(request.params?.additionalDirectories) ? request.params.additionalDirectories : [];
-          nextParams = {
-            ...(request.params || {}),
-            additionalDirectories: [...new Set([...existing, ...directories])],
-          };
-        }
+      }
+      const supportsAdditionalDirs = Boolean(sessionCapabilities && ('additionalDirectories' in sessionCapabilities));
+      if (directories.length && !supportsAdditionalDirs) {
+        reject(request.id, 'This Antigravity version does not accept additional directories; update the Antigravity CLI to open this project.');
+        return;
+      }
+      const worktreeGitDir = supportsAdditionalDirs ? worktreeGitCommonDir(request.params?.cwd) : null;
+      const mergedExtraDirs = worktreeGitDir ? [...directories, worktreeGitDir] : directories;
+      if (mergedExtraDirs.length) {
+        const existing = Array.isArray(request.params?.additionalDirectories) ? request.params.additionalDirectories : [];
+        nextParams = {
+          ...(request.params || {}),
+          additionalDirectories: [...new Set([...existing, ...mergedExtraDirs])],
+        };
       }
       const prevServers = request.params?.mcpServers;
       const nextServers = mcpBudget.rewriteServers(prevServers);

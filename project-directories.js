@@ -44,13 +44,68 @@ function git(dir, args) {
   });
 }
 
-function mainProjectDirectory(cwd) {
+function inspectGitWorktree(cwd) {
   const lineEnd = process.platform === 'win32' ? /\r?\n$/ : /\n$/;
-  let checkout;
+  let lines;
   try {
-    checkout = fs.realpathSync(git(cwd, ['rev-parse', '--show-toplevel']).replace(lineEnd, ''));
+    lines = git(cwd, ['rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir'])
+      .replace(lineEnd, '')
+      .split(/\r?\n/);
   } catch {
-    // If Git is unavailable, use an ordinary repository root or a non-Git task directory.
+    return null;
+  }
+  if (lines.length !== 3) return null;
+  let checkout;
+  let gitDir;
+  let commonDir;
+  try {
+    checkout = fs.realpathSync(lines[0]);
+    gitDir = fs.realpathSync(path.resolve(cwd, lines[1]));
+    commonDir = fs.realpathSync(path.resolve(cwd, lines[2]));
+  } catch {
+    return null;
+  }
+  if (gitDir === commonDir) {
+    return { isLinkedWorktree: false, checkout, gitDir, commonDir };
+  }
+  const records = git(checkout, ['worktree', 'list', '--porcelain', '-z']).split('\0\0');
+  const isBare = records[0].split('\0').includes('bare');
+  const rawWorktrees = records
+    .map((record) => record.split('\0')[0])
+    .filter((field) => field.startsWith('worktree '))
+    .map((field) => path.resolve(field.slice(9)));
+  let mainWorktree = null;
+  let mainWorktreeError = null;
+  if (!isBare && rawWorktrees.length > 0) {
+    try {
+      mainWorktree = fs.realpathSync(rawWorktrees[0]);
+    } catch (error) {
+      mainWorktreeError = error;
+    }
+  }
+  const verified = rawWorktrees.some((entry) => {
+    try {
+      return fs.realpathSync(entry) === checkout;
+    } catch {
+      return false;
+    }
+  });
+  return {
+    isLinkedWorktree: true,
+    checkout,
+    gitDir,
+    commonDir,
+    isBare,
+    verified,
+    mainWorktree,
+    mainWorktreeError,
+  };
+}
+
+function mainProjectDirectory(cwd) {
+  const info = inspectGitWorktree(cwd);
+  if (!info) {
+    // If Git is unavailable or cwd is a bare repo / non-Git directory, fall back to filesystem scan.
     for (let candidate = cwd; ; candidate = path.dirname(candidate)) {
       const dotGit = fs.statSync(path.join(candidate, '.git'), { throwIfNoEntry: false });
       if (dotGit) return dotGit.isDirectory() ? candidate : null;
@@ -58,15 +113,40 @@ function mainProjectDirectory(cwd) {
       if (path.dirname(candidate) === candidate) return cwd;
     }
   }
-  const gitDirectory = (option) => fs.realpathSync(path.resolve(cwd, git(cwd, ['rev-parse', option]).replace(lineEnd, '')));
-  if (gitDirectory('--git-dir') === gitDirectory('--git-common-dir')) return checkout;
+  if (!info.isLinkedWorktree) return info.checkout;
+  if (info.isBare) return null;
+  if (!info.verified) throw new Error('Could not verify linked Git worktree: ' + info.checkout);
+  if (info.mainWorktreeError) throw info.mainWorktreeError;
+  return info.mainWorktree;
+}
 
-  const records = git(checkout, ['worktree', 'list', '--porcelain', '-z']).split('\0\0');
-  if (records[0].split('\0').includes('bare')) return null;
-  const worktrees = records.map((record) => record.split('\0')[0])
-    .filter((field) => field.startsWith('worktree ')).map((field) => path.resolve(field.slice(9)));
-  if (!worktrees.includes(checkout)) throw new Error('Could not verify linked Git worktree: ' + checkout);
-  return fs.realpathSync(worktrees[0]);
+function worktreeGitCommonDir(workingDirectory) {
+  if (typeof workingDirectory !== 'string' || !path.isAbsolute(workingDirectory)) return null;
+  let cwd;
+  try {
+    cwd = fs.realpathSync(workingDirectory);
+    if (!fs.statSync(cwd).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  let info;
+  try {
+    info = inspectGitWorktree(cwd);
+  } catch {
+    return null;
+  }
+  if (!info || !info.isLinkedWorktree || !info.verified || !contains(info.commonDir, info.gitDir)) {
+    return null;
+  }
+  try {
+    if (!fs.statSync(info.commonDir).isDirectory()) return null;
+    if (!fs.existsSync(path.join(info.commonDir, 'HEAD')) || !fs.existsSync(path.join(info.commonDir, 'objects'))) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return info.commonDir;
 }
 
 function directory(value, base) {
@@ -117,4 +197,4 @@ function projectSettings({ action, configPath, expectedConfigPath }) {
   return { configPath, changed: true };
 }
 
-module.exports = { readConfigPath, projectDirectories, projectSettings };
+module.exports = { readConfigPath, projectDirectories, projectSettings, worktreeGitCommonDir };

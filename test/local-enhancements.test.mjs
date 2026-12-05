@@ -113,6 +113,12 @@ if (JSON.stringify(args) === REMOTE_ARGS) {
 }
 // The arguments Cindy's entry must use: session settings (no paid credits), ACP, no telemetry.
 if (args[0] === '--log-file' && require('node:path').isAbsolute(args[1]) && require('node:path').basename(args[1]) === 'session.log') args.splice(0, 2);
+if (process.env.FAKE_AGY_ALLOW_ACCOUNT_DIR === '1') {
+  const gIdx = args.indexOf('--gemini-dir');
+  if (gIdx !== -1) args.splice(gIdx, 2);
+  const aIdx = args.indexOf('--app-data-dir');
+  if (aIdx !== -1) args.splice(aIdx, 2);
+}
 if (JSON.stringify(args) !== ${JSON.stringify(JSON.stringify(EXPECTED_ACP_ARGS))}) {
   process.stderr.write('fake-agy: unexpected arguments ' + JSON.stringify(args) + '\\n');
   process.exit(2);
@@ -426,7 +432,8 @@ describe('agy-acp local enhancements', { concurrency: 8, timeout: 20_000 }, () =
     git('-C', main, 'worktree', 'add', '-qb', 'linked', worktree);
     const configPath = '.antigravity/refine-os.local.json';
     const updatedDir = path.join(main, 'updated skills');
-    const expectedDirs = [updatedDir, main];
+    const mainGitDir = path.join(main, '.git');
+    const expectedDirs = [updatedDir, main, mainGitDir];
     const mainConfig = path.join(main, configPath);
     fs.mkdirSync(path.dirname(mainConfig));
     fs.mkdirSync(updatedDir);
@@ -466,7 +473,7 @@ describe('agy-acp local enhancements', { concurrency: 8, timeout: 20_000 }, () =
     fs.writeFileSync(mainConfig, JSON.stringify({ addDirs: [] }));
     bridge.child.stdin.write(open(worktree, 9));
     await waitFor(() => bridge.stdout.text().includes('"id":9'), 8_000, 'second session response');
-    assert.deepEqual(reply(9).result, { cwd: worktree, additionalDirectories: [] });
+    assert.deepEqual(reply(9).result, { cwd: worktree, additionalDirectories: [mainGitDir] });
     bridge.child.stdin.write(open(independent, 3));
     await waitFor(() => bridge.stdout.text().includes('"id":3'), 8_000, 'cross-project response');
     assert.deepEqual(reply(3).result, { cwd: independent, additionalDirectories: [] });
@@ -503,6 +510,152 @@ describe('agy-acp local enhancements', { concurrency: 8, timeout: 20_000 }, () =
     fs.renameSync(worktree, path.join(container, 'displaced'));
     git('init', '-q', worktree);
     assert.deepEqual(projectDirectories(configPath, worktree), [], 'the new repository has no configuration at the old worktree path');
+  });
+
+  test('linked worktree automatically injects main .git without configPath and degrades silently when unsupported', { skip: isWin }, async (t) => {
+    const fixture = makeFixture(t);
+    const container = fs.realpathSync(fixture.dir);
+    const main = path.join(container, 'main');
+    const worktree = path.join(container, 'wt');
+    const subDir = path.join(worktree, 'nested');
+    const plain = path.join(container, 'plain');
+    const bare = path.join(container, 'bare.git');
+    const bareWorktree = path.join(container, 'bare-wt');
+    const git = (...args) => execFileSync('git', args, { stdio: 'ignore' });
+    git('init', '-q', main);
+    git('-C', main, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'init');
+    git('-C', main, 'worktree', 'add', '-qb', 'wt-branch', worktree);
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(plain, { recursive: true });
+    git('clone', '--bare', '-q', main, bare);
+    git('-C', bare, 'worktree', 'add', '-qb', 'bare-branch', bareWorktree);
+
+    const { worktreeGitCommonDir } = await import('../project-directories.js');
+    const mainGitDir = path.join(main, '.git');
+    assert.equal(worktreeGitCommonDir(worktree), mainGitDir);
+    assert.equal(worktreeGitCommonDir(subDir), mainGitDir);
+    assert.equal(worktreeGitCommonDir(bareWorktree), bare);
+    assert.equal(worktreeGitCommonDir(main), null);
+    assert.equal(worktreeGitCommonDir(plain), null);
+    assert.equal(worktreeGitCommonDir(path.join(container, 'missing')), null);
+    assert.equal(worktreeGitCommonDir('relative/path'), null);
+    assert.equal(worktreeGitCommonDir(123), null);
+    assert.equal(worktreeGitCommonDir({}), null);
+
+    // Even with every optional interceptor flag disabled and no configPath, linked worktree .git injection stays active and non-string cwd does not crash the bridge.
+    const bridge = startBridge({
+      ...fixture.env,
+      AGY_ACP_DISABLE_MCP_BUDGET: '1',
+      AGY_ACP_DISABLE_SESSION_START: '1',
+      AGY_ACP_DISABLE_IDLE_WATCHDOG: '1',
+    });
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'initialize response');
+    const rpc = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    const replies = () => bridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse);
+    const reply = (id) => replies().find((message) => message.id === id);
+
+    bridge.child.stdin.write(rpc(2, 'session/new', { cwd: worktree }));
+    await waitFor(() => bridge.stdout.text().includes('"id":2'), 8_000, 'worktree without configPath');
+    assert.deepEqual(reply(2).result, { cwd: worktree, additionalDirectories: [mainGitDir] });
+
+    bridge.child.stdin.write(rpc(3, 'session/load', { cwd: subDir, sessionId: 's', additionalDirectories: [mainGitDir, plain] }));
+    await waitFor(() => bridge.stdout.text().includes('"id":3'), 8_000, 'worktree subdir dedup');
+    assert.deepEqual(reply(3).result, { cwd: subDir, additionalDirectories: [mainGitDir, plain] });
+
+    bridge.child.stdin.write(rpc(4, 'session/new', { cwd: main }));
+    await waitFor(() => bridge.stdout.text().includes('"id":4'), 8_000, 'main checkout unchanged');
+    assert.deepEqual(reply(4).result, { cwd: main, additionalDirectories: [] });
+
+    bridge.child.stdin.write(rpc(5, 'session/new', { cwd: 123 }));
+    await waitFor(() => bridge.stdout.text().includes('"id":5'), 8_000, 'non-string cwd does not crash bridge');
+    assert.deepEqual(reply(5).result, { cwd: 123, additionalDirectories: [] });
+
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+
+    const legacyFixture = makeFixture(t, { extraEnv: { FAKE_AGY_NO_SESSION_DIRS: '1' } });
+    const legacyBridge = startBridge(legacyFixture.env);
+    t.after(() => legacyBridge.child.kill());
+    legacyBridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => legacyBridge.stdout.text().includes('"id":0'), 8_000, 'legacy initialize response');
+    legacyBridge.child.stdin.write(rpc(2, 'session/new', { cwd: worktree }));
+    await waitFor(() => legacyBridge.stdout.text().includes('"id":2'), 8_000, 'legacy worktree response');
+    const legacyReply = legacyBridge.stdout.text().trim().split(String.fromCharCode(10)).map(JSON.parse).find((m) => m.id === 2);
+    assert.deepEqual(legacyReply.result, { cwd: worktree, additionalDirectories: [] });
+    legacyBridge.child.stdin.end();
+    assert.equal((await legacyBridge.closed).code, 0);
+
+    // On a --separate-git-dir repo, linked worktree config is never treated as the main project config, while worktreeGitCommonDir still resolves the shared git dir.
+    const sepGitDir = path.join(container, 'sep-git-dir');
+    const sepMain = path.join(container, 'sep-main');
+    const sepWt = path.join(container, 'sep-wt');
+    git('init', '-q', '--separate-git-dir', sepGitDir, sepMain);
+    git('-C', sepMain, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'init');
+    git('-C', sepMain, 'worktree', 'add', '-qb', 'sep-branch', sepWt);
+    const sepWtConfig = path.join(sepWt, '.antigravity', 'refine-os.local.json');
+    fs.mkdirSync(path.dirname(sepWtConfig), { recursive: true });
+    fs.writeFileSync(sepWtConfig, JSON.stringify({ addDirs: ['.'] }));
+    fs.rmSync(sepMain, { recursive: true, force: true });
+    const { projectDirectories } = await import('../project-directories.js');
+    assert.deepEqual(projectDirectories('.antigravity/refine-os.local.json', sepWt), []);
+    assert.equal(worktreeGitCommonDir(sepWt), sepGitDir);
+  });
+
+  test('isolated account local launch mirrors global hooks.json without overwriting custom account hooks', { skip: isWin }, async (t) => {
+    const fixture = makeFixture(t);
+    const { syncGlobalHooks } = await import('../agy-account-dir.js');
+    const homeDir = fixture.env.HOME;
+    const globalHooks = path.join(homeDir, '.gemini', 'config', 'hooks.json');
+    const accountDir = path.join(fixture.dir, 'account-1');
+    fs.mkdirSync(accountDir, { recursive: true });
+    const accountHooks = path.join(accountDir, '.gemini', 'config', 'hooks.json');
+
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir }), { status: 'absent' });
+    assert.throws(() => fs.lstatSync(accountHooks), { code: 'ENOENT' });
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir: 'relative/home' }), { status: 'absent' });
+
+    const realHooks = path.join(fixture.dir, 'shared-hooks.json');
+    fs.writeFileSync(realHooks, '{"deny-guard":{}}\n');
+    fs.mkdirSync(path.dirname(globalHooks), { recursive: true });
+    fs.symlinkSync(realHooks, globalHooks);
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir }), { status: 'linked' });
+    assert.equal(fs.lstatSync(accountHooks).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(accountHooks), globalHooks);
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir }), { status: 'unchanged' });
+
+    fs.unlinkSync(globalHooks);
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir }), { status: 'removed' });
+    assert.throws(() => fs.lstatSync(accountHooks), { code: 'ENOENT' });
+
+    // Symlink loop on source is treated as absent and cleans up a previously managed link.
+    fs.symlinkSync(realHooks, globalHooks);
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir }), { status: 'linked' });
+    fs.unlinkSync(globalHooks);
+    fs.symlinkSync(globalHooks, globalHooks);
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir }), { status: 'removed' });
+    assert.throws(() => fs.lstatSync(accountHooks), { code: 'ENOENT' });
+    fs.unlinkSync(globalHooks);
+
+    fs.symlinkSync(realHooks, globalHooks);
+    fs.mkdirSync(path.dirname(accountHooks), { recursive: true });
+    fs.writeFileSync(accountHooks, '{"custom":{}}\n');
+    assert.deepEqual(syncGlobalHooks(accountDir, { homeDir }), { status: 'preserved' });
+    assert.equal(fs.lstatSync(accountHooks).isFile(), true);
+    assert.equal(fs.readFileSync(accountHooks, 'utf8'), '{"custom":{}}\n');
+
+    const accountDir2 = path.join(fixture.dir, 'account-2');
+    fs.mkdirSync(accountDir2, { recursive: true });
+    const bridge = startBridge({ ...fixture.env, FAKE_AGY_ALLOW_ACCOUNT_DIR: '1' }, ['--cindy-account-dir', accountDir2]);
+    t.after(() => bridge.child.kill());
+    bridge.child.stdin.write(INITIALIZE);
+    await waitFor(() => bridge.stdout.text().includes('"id":0'), 8_000, 'account bridge initialize');
+    const accountHooks2 = path.join(accountDir2, '.gemini', 'config', 'hooks.json');
+    assert.equal(fs.lstatSync(accountHooks2).isSymbolicLink(), true);
+    assert.equal(fs.readlinkSync(accountHooks2), globalHooks);
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
   });
 
   const localProject = (t, { config, extraEnv = {} } = {}) => {
