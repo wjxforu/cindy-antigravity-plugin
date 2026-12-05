@@ -3,8 +3,8 @@
   "id": "agy-acp",
   "name": "Antigravity",
   "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.7.8",
-  "releaseNotes": "同步官方 cindy-antigravity-acp 至 76488be（#458/#459/#463/#450/#462/#482/#485/#498/#509/#520：多步工具回合输出 token 上报、防 Claude/GPT 耗尽误拦 Gemini、挂载 cindy_scheduler 时屏蔽内置 schedule、远程落盘媒体 read_file 门控、错误/第三方配额归类与官方连字符 MCP 修复替换本地补丁），保留本机四项增强与直选模型参考单价。",
+  "version": "0.7.9",
+  "releaseNotes": "本地会话自动将 linked-worktree 主仓库 .git 目录注入 ACP additionalDirectories（修复只读 research 子代理在独立 worktree 中无法执行 git status / git diff 的问题），并为隔离账号目录自动镜像全局 ~/.gemini/config/hooks.json（同步保留远程/分享隔离边界）。",
   "minCindyVersion": "0.1.148",
   "icon": "icon.png",
   "locales": {
