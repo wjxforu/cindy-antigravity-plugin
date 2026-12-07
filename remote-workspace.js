@@ -1263,6 +1263,10 @@ function startRemoteWorkspace(agyPath, host) {
       }
       requestUsageRelay.response(message);
       const classified = errorRelay.response(message, (item) => toClient(item, agent.stdout));
+      if (isObject(classified?.error)) {
+        failOpen(classified.error);
+        return;
+      }
       const outgoing = attachReferencePricesToMessage(classified);
       if (outgoing !== message) toClient(outgoing, agent.stdout);
       else toClientLine(line, agent.stdout);

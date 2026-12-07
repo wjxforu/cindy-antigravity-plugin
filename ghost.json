@@ -3,8 +3,8 @@
   "id": "agy-acp",
   "name": "Antigravity",
   "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.7.9",
-  "releaseNotes": "本地会话自动将 linked-worktree 主仓库 .git 目录注入 ACP additionalDirectories（修复只读 research 子代理在独立 worktree 中无法执行 git status / git diff 的问题），并为隔离账号目录自动镜像全局 ~/.gemini/config/hooks.json（同步保留远程/分享隔离边界）。",
+  "version": "0.7.10",
+  "releaseNotes": "同步官方上游至 03d98a1（#517 模型目录代理/断网识别与结构化 network-error、#543 官方安装包下载上限提至 512 MiB、#544/#545 默认账号状态探测退避与超时结果保留），保留全部本地增强与直选模型参考单价。",
   "minCindyVersion": "0.1.148",
   "icon": "icon.png",
   "locales": {
