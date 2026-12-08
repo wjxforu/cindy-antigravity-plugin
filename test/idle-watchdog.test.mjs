@@ -668,7 +668,6 @@ process.stdin.on('end', () => {
         HOME: dir,
         USERPROFILE: dir,
         PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-        AGY_ACP_DISABLE_MCP_BUDGET: '1',
         AGY_ACP_SESSION_START_SCRIPT: path.join(dir, 'nonexistent-bootstrap.sh'),
         ...extraEnv,
       },

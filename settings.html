@@ -78,23 +78,6 @@
   }
   .idle-watchdog-row select:focus-visible { outline: 2px solid var(--focus-ring, #4c8bf5); outline-offset: 2px; }
   #idle-watchdog-status { overflow-wrap: anywhere; }
-  .mcp-budget h2 { margin: 0; font: inherit; font-weight: 600; }
-  .mcp-budget-summary { margin: 8px 0 0; font-size: 12px; color: var(--text-secondary, #5c5c58); font-variant-numeric: tabular-nums; }
-  .mcp-budget-summary[data-tone="warning"] { color: var(--warning-fg, #b54708); }
-  .mcp-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin: 12px 0 0; }
-  .mcp-item {
-    display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px;
-    border: 1px solid var(--border-default, #e4e4e0); border-radius: 8px; cursor: pointer;
-  }
-  .mcp-item input { margin: 2px 0 0; flex: none; }
-  .mcp-item-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .mcp-item-head { display: flex; flex-direction: column; gap: 1px; }
-  .mcp-item-title { font-weight: 500; }
-  .mcp-item-meta { font-size: 11px; color: var(--text-tertiary, #8a8a86); overflow-wrap: anywhere; }
-  .mcp-item-hint { font-size: 12px; color: var(--text-secondary, #5c5c58); overflow-wrap: anywhere; }
-  .mcp-rare { display: flex; align-items: flex-start; gap: 8px; margin: 12px 0 0; font-size: 12px; color: var(--text-secondary, #5c5c58); cursor: pointer; }
-  .mcp-rare input { margin: 2px 0 0; flex: none; }
-  #mcp-budget-status { overflow-wrap: anywhere; }
   .foot { margin: 16px 0 0; color: var(--text-tertiary, #8a8a86); font-size: 12px; }
   .cli-version-label { display: flex; align-items: center; align-self: start; min-height: 32px; }
   dd.cli-version { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
@@ -220,30 +203,9 @@
     <p class="note" id="idle-watchdog-status" role="status" aria-live="polite" hidden></p>
   </section>
 
-  <section class="account mcp-budget" aria-labelledby="mcp-budget-title">
-    <h2 id="mcp-budget-title"></h2>
-    <p class="account-help" id="mcp-budget-help"></p>
-    <p class="mcp-budget-summary" id="mcp-budget-summary" aria-live="polite"></p>
-    <form id="mcp-budget-form">
-      <div class="mcp-list" id="mcp-budget-list"></div>
-      <label class="mcp-rare" id="mcp-budget-hide-rare-row" hidden>
-        <input id="mcp-budget-hide-rare" type="checkbox" checked>
-        <span id="mcp-budget-hide-rare-label"></span>
-      </label>
-      <p class="account-help" id="mcp-budget-draft" hidden></p>
-      <div class="actions">
-        <button id="mcp-budget-save" type="submit" disabled></button>
-        <button id="mcp-budget-reset" type="button" disabled></button>
-        <button id="mcp-budget-retry" type="button" hidden></button>
-      </div>
-    </form>
-    <p class="note" id="mcp-budget-status" role="status" aria-live="polite" hidden></p>
-  </section>
-
   <script src="cli-settings.js"></script>
   <script src="project-settings.js"></script>
   <script src="idle-watchdog-settings.js"></script>
-  <script src="mcp-budget-settings.js"></script>
   <script src="settings.js"></script>
 </body>
 </html>

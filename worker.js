@@ -52,7 +52,6 @@ const { listModels, readModelSession, rememberModelSession } = require('./agy-mo
 const account = require('./agy-account.js');
 const { readUsageReport, defaultUsageRetry, defaultStatusRetry } = require('./agy-usage.js');
 const { projectSettings } = require('./project-directories.js');
-const { mcpBudgetSettings } = require('./agy-mcp-budget.js');
 const { idleWatchdogSettings } = require('./agy-idle-watchdog.js');
 
 const HARNESS_ID = 'agy';
@@ -223,13 +222,6 @@ const handlers = {
   projectSettings(params) {
     try {
       return projectSettings(params);
-    } catch (error) {
-      return { error: error.message };
-    }
-  },
-  mcpBudgetSettings(params) {
-    try {
-      return mcpBudgetSettings(params);
     } catch (error) {
       return { error: error.message };
     }

@@ -3,8 +3,8 @@
   "id": "agy-acp",
   "name": "Antigravity",
   "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.7.10",
-  "releaseNotes": "同步官方上游至 03d98a1（#517 模型目录代理/断网识别与结构化 network-error、#543 官方安装包下载上限提至 512 MiB、#544/#545 默认账号状态探测退避与超时结果保留），保留全部本地增强与直选模型参考单价。",
+  "version": "0.7.11",
+  "releaseNotes": "远程工作区适配 agy 1.5.26 Lazy MCP（放行 call_mcp_tool / list_resources / read_resource，并扩展 read_file 门禁与 relay 校验按本次任务 serverNames 放行 MCP schema 文件）；移除在 Lazy 模式下已失效/负收益的本地 MCP 预算代理与设置项。",
   "minCindyVersion": "0.1.148",
   "icon": "icon.png",
   "locales": {

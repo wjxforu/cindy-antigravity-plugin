@@ -34,7 +34,6 @@ const {
 } = require('./agy-account-dir.js');
 const { accountErrorRelay, isolationViolationLine } = require('./agy-account-errors.js');
 const { isSessionOpen } = require('./agy-mcp.js');
-const { createMcpBudgetProxy, readMcpBudgetSettings } = require('./agy-mcp-budget.js');
 const { acpArgsFor, detectAgy, readCustomAgyConfig, resolveAgy, spawnAgy, killTree } = require('./resolve-agy.js');
 const { createSessionStartRunner, injectPromptContext } = require('./agy-session-start.js');
 const { createStreamIdleWatchdog, resolveIdleTimeoutMs } = require('./agy-idle-watchdog.js');
@@ -108,19 +107,6 @@ async function run(agyPath, options) {
     process.stderr.write(`[agy-acp] Ignoring invalid local project settings: ${describe(error)}\n`);
   }
 
-  const disabledBudget = process.env.AGY_ACP_DISABLE_MCP_BUDGET === '1';
-  if (!disabledBudget) {
-    try {
-      readMcpBudgetSettings();
-    } catch (error) {
-      process.stderr.write(`[agy-acp] Ignoring invalid MCP budget settings: ${describe(error)}\n`);
-    }
-  }
-  const mcpBudget = createMcpBudgetProxy({
-    disabled: disabledBudget,
-  });
-  await mcpBudget.start();
-
   const sessionStart = createSessionStartRunner({ agyPath });
   let sendToAgent = null;
   let abandonSteeringTurn = null;
@@ -165,7 +151,6 @@ async function run(agyPath, options) {
     verification?.dispose();
     idleWatchdog.close();
     sessionStart.killAllNow();
-    mcpBudget.close();
     exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
     return;
   }
@@ -214,7 +199,6 @@ async function run(agyPath, options) {
     verification?.cancel?.();
     idleWatchdog.close();
     sessionStart.killAllNow();
-    mcpBudget.close();
     detachSteering?.();
     const done = () => process.exit(code);
     const flushStdout = () => {
@@ -254,7 +238,6 @@ async function run(agyPath, options) {
     stopCode = 128 + (os.constants.signals[signal] || os.constants.signals.SIGTERM);
     idleWatchdog.close();
     sessionStart.close();
-    mcpBudget.close();
     terminate();
     verification?.cancel?.();
     setTimeout(() => finish(stopCode), SIGNAL_GRACE_MS + 300).unref();
@@ -309,8 +292,8 @@ async function run(agyPath, options) {
     replyJson({ jsonrpc: '2.0', id, error: { code: -32602, message } });
   }
 
-  // Cindy -> agy. Rewrites session-open frames (project directories, linked-worktree .git,
-  // and MCP budgets), starts local SessionStart bootstrap in parallel, and injects bootstrap context ahead of the first prompt.
+  // Cindy -> agy. Rewrites session-open frames (project directories and linked-worktree .git),
+  // starts local SessionStart bootstrap in parallel, and injects bootstrap context ahead of the first prompt.
   const inputStream = new PassThrough();
   const input = inputStream;
   {
@@ -499,11 +482,6 @@ async function run(agyPath, options) {
           additionalDirectories: [...new Set([...existing, ...mergedExtraDirs])],
         };
       }
-      const prevServers = request.params?.mcpServers;
-      const nextServers = mcpBudget.rewriteServers(prevServers);
-      if (nextServers !== prevServers) {
-        nextParams = { ...(nextParams ?? request.params), mcpServers: nextServers };
-      }
       const openToken = sessionStart.enabled || sid ? ++nextOpenToken : 0;
       if (sid) invalidateSessionOpen(sid, openToken);
       if (sessionStart.enabled && typeof request.params?.cwd === 'string' && request.params.cwd) {
@@ -610,7 +588,6 @@ async function run(agyPath, options) {
       verification?.dispose();
       idleWatchdog.close();
       sessionStart.killAllNow();
-      mcpBudget.close();
       exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
       return;
     }

@@ -109,7 +109,6 @@
   var renderMaintenance = window.createCliMaintenance(channel, requestDetect, 'recheck');
   var renderProjects = window.createProjectSettings?.(channel, wake);
   var renderIdleWatchdog = window.createIdleWatchdogSettings?.(channel, wake);
-  var renderMcpBudget = window.createMcpBudgetSettings?.(channel, wake);
   var snapshot = null;
   var error = null;
   var pending = null;
@@ -142,7 +141,6 @@
         document.documentElement.lang = locale;
         if (renderProjects) renderProjects(locale);
         if (renderIdleWatchdog) renderIdleWatchdog(locale);
-        if (renderMcpBudget) renderMcpBudget(locale);
         render();
       });
   }
