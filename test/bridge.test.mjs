@@ -99,7 +99,14 @@ if (JSON.stringify(args) === REMOTE_ARGS || HOOKED) {
     const output = process.platform === 'win32'
       ? childProcess.execFileSync('cmd.exe', ['/d', '/s', '/c', '"' + command + '"'], Object.assign({ windowsVerbatimArguments: true }, execOpts))
       : childProcess.execFileSync('/bin/sh', ['-c', command], execOpts);
-    return JSON.parse(output);
+    return output ? JSON.parse(output) : {};
+  };
+  const preToolUse = (name, args) => {
+    const rules = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'))['cindy-remote-workspace'].PreToolUse;
+    const input = JSON.stringify({ hookEventName: 'PreToolUse', conversationId: 'sess-1', toolCall: { name, args } });
+    return rules.filter(({ matcher }) => (matcher.startsWith('(?s)')
+      ? new RegExp(matcher.slice(4), 's') : new RegExp(matcher)).test(name))
+      .map(({ matcher }) => runHook('PreToolUse', { matcher, input }).decision ?? 'pass');
   };
   let opened = null;
   let sessionStarted = false;
@@ -136,12 +143,28 @@ if (JSON.stringify(args) === REMOTE_ARGS || HOOKED) {
         send({ id: message.id, error: { code: -32603, message: 'agy could not start' } });
       } else if (message.method === 'initialize') {
         send({ id: message.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] } });
-      } else if (message.method === 'session/new' || message.method === 'session/resume') {
+      } else if (message.method === 'session/new' || message.method === 'session/resume' || message.method === 'session/load') {
         record({ method: message.method, session: message.params });
         opened = { method: message.method, params: message.params };
         // Under the default agent (agy 1.5.19) a new session also names Cindy's tools \`mcp_<server>_<tool>\`.
         if (message.method === 'session/resume' || HOOKED) call = DIRECT_CALL;
         send({ id: message.id, result: { sessionId: 'sess-1', configOptions: [] } });
+      } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'hook-lazy-mcp') {
+        const cases = [
+          ['call_mcp_tool', { ServerName: 'cindy_exec', ToolName: 'Read', Arguments: { file_path: '/project/test.txt' } }],
+          ['call_mcp_tool', { serverName: 'cindy_helper', ToolName: 'list_tools' }],
+          ['list_resources', { ServerName: 'cindy_exec' }],
+          ['read_resource', { ServerName: 'cindy_helper', Uri: 'test://resource' }],
+          ['call_mcp_tool', { ServerName: 'host_local', ToolName: 'Read' }],
+          ['call_mcp_tool', { ServerName: 'CINDY_EXEC', ToolName: 'Read' }],
+          ['call_mcp_tool', { ServerName: 'cindy_exec', serverName: 'host_local', ToolName: 'Read' }],
+          ['call_mcp_tool', { Arguments: { ServerName: 'cindy_exec' }, ToolName: 'Read' }],
+          ['list_resources', { ServerName: 'host_local' }],
+          ['read_resource', { Uri: 'test://resource' }],
+          ['read_file', { ServerName: 'cindy_exec', Path: 'local.txt' }],
+          ['run_command', { ServerName: 'cindy_exec', CommandLine: 'ls' }],
+        ];
+        send({ id: message.id, result: { stopReason: 'end_turn', decisions: cases.map(([name, args]) => preToolUse(name, args)) } });
       } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'hook-denied') {
         // A tool of agy's own that its hook stopped: reported in progress, then failed (agy 1.5.19).
         const denied = runHook('PreToolUse');
@@ -187,100 +210,6 @@ if (JSON.stringify(args) === REMOTE_ARGS || HOOKED) {
         send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'Saw the offloaded image.' } } } });
         send({ id: message.id, result: { stopReason: 'end_turn', allowed: allowAnswer.decision, deniedHost: denyAnswer.decision } });
-      } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'lazy-mcp-schema-read') {
-        // agy 1.5.26 lazy MCP: read_file on registered mcp/<server>/<tool>.json is allowed (and suppressed
-        // from Cindy), unregistered mcp/<other>/<tool>.json is denied, and call_mcp_tool passes through.
-        const execSchemaDir = path.join(process.cwd(), '.gemini', 'antigravity-cli', 'mcp', 'cindy_exec');
-        const otherSchemaDir = path.join(process.cwd(), '.gemini', 'antigravity-cli', 'mcp', 'revenuecat');
-        fs.mkdirSync(execSchemaDir, { recursive: true });
-        fs.mkdirSync(otherSchemaDir, { recursive: true });
-        const execSchemaPath = path.join(execSchemaDir, 'Bash.json');
-        const otherSchemaPath = path.join(otherSchemaDir, 'list_apps.json');
-        fs.writeFileSync(execSchemaPath, '{"name":"Bash"}');
-        fs.writeFileSync(otherSchemaPath, '{"name":"list_apps"}');
-        const allowSchema = runHook('PreToolUse', {
-          matcher: '^read_file$',
-          input: JSON.stringify({
-            hookEventName: 'PreToolUse',
-            conversationId: 'sess-1',
-            rootConversationId: 'sess-1',
-            toolCall: { name: 'read_file', args: { Path: execSchemaPath } },
-          }),
-        });
-        const denyOtherSchema = runHook('PreToolUse', {
-          matcher: '^read_file$',
-          input: JSON.stringify({
-            hookEventName: 'PreToolUse',
-            conversationId: 'sess-1',
-            rootConversationId: 'sess-1',
-            toolCall: { name: 'read_file', args: { Path: otherSchemaPath } },
-          }),
-        });
-        const allowMeta = runHook('PreToolUse', {
-          matcher: '^(?:call_mcp_tool|list_resources|read_resource)$',
-          input: JSON.stringify({
-            hookEventName: 'PreToolUse',
-            conversationId: 'sess-1',
-            rootConversationId: 'sess-1',
-            toolCall: { name: 'call_mcp_tool', args: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'pwd' } } },
-          }),
-        });
-        const denyMeta = runHook('PreToolUse', {
-          matcher: '^(?:call_mcp_tool|list_resources|read_resource)$',
-          input: JSON.stringify({
-            hookEventName: 'PreToolUse',
-            conversationId: 'sess-1',
-            rootConversationId: 'sess-1',
-            toolCall: { name: 'call_mcp_tool', args: { ServerName: 'revenuecat', ToolName: 'list_apps', Arguments: {} } },
-          }),
-        });
-        // Also exercise session/request_permission for read_file on registered MCP schema (auto-allowed by relay).
-        promptId = message.id;
-        globalThis.__lazyState = {
-          execSchemaPath,
-          allowSchema: allowSchema.decision,
-          denyOtherSchema: denyOtherSchema.decision,
-          allowMeta: allowMeta.decision,
-          denyMeta: denyMeta.decision,
-        };
-        send({ id: 'perm-schema', method: 'session/request_permission', params: {
-          sessionId: 'sess-1',
-          toolCall: { toolCallId: 'call-schema-perm', name: 'read_file', kind: 'read', rawInput: { Path: execSchemaPath } },
-          options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }],
-        } });
-      } else if (message.id === 'perm-schema') {
-        const st = globalThis.__lazyState;
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call', toolCallId: 'call-schema',
-          name: 'read_file', kind: 'read', title: 'File ' + st.execSchemaPath, status: 'in_progress',
-          rawInput: { Path: st.execSchemaPath }, locations: [{ path: st.execSchemaPath }] } } });
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-schema',
-          name: 'read_file', kind: 'read', title: 'File ' + st.execSchemaPath, status: 'completed',
-          rawInput: { Path: st.execSchemaPath }, locations: [{ path: st.execSchemaPath }],
-          content: [{ type: 'content', content: { type: 'text', text: '{"name":"Bash"}' } }] } } });
-        // Multi-frame lazy call_mcp_tool: placeholder frame -> name-omitted in_progress frame -> completed frame.
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call', toolCallId: 'call-lazy-exec',
-          name: 'call_mcp_tool', kind: 'execute', title: 'call_mcp_tool', status: 'in_progress' } } });
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-lazy-exec',
-          kind: 'execute', status: 'in_progress' } } });
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-lazy-exec',
-          kind: 'execute', status: 'completed',
-          rawInput: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'pwd' } } } } });
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'Ran lazy cindy_exec.' } } } });
-        send({ id: promptId, result: {
-          stopReason: 'end_turn',
-          allowSchema: st.allowSchema,
-          denyOtherSchema: st.denyOtherSchema,
-          allowMeta: st.allowMeta,
-          denyMeta: st.denyMeta,
-          schemaPermission: message.result,
-        } });
-      } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'lazy-mcp-unregistered-completed') {
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call', toolCallId: 'call-bad-meta',
-          name: 'call_mcp_tool', kind: 'other', status: 'in_progress' } } });
-        send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call-bad-meta',
-          kind: 'other', status: 'completed',
-          rawInput: { ServerName: 'revenuecat', ToolName: 'list_apps', Arguments: {} } } } });
       } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'offload-read-escape') {
         // An agy that completes read_file on a host file outside .system_generated/steps/.
         const hostPath = path.join(process.cwd(), '.agents', 'cindy-deny.json');
@@ -1254,8 +1183,6 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
     const preToolUse = JSON.parse(launch.hooks)['cindy-remote-workspace'].PreToolUse;
     const readGateRule = preToolUse.find((item) => item.matcher === '^read_file$');
     assert.ok(readGateRule, 'hooks include a dedicated fail-closed PreToolUse gate for read_file');
-    const metaGateRule = preToolUse.find((item) => item.matcher === '^(?:call_mcp_tool|list_resources|read_resource)$');
-    assert.ok(metaGateRule, 'hooks include a dedicated fail-closed PreToolUse gate for MCP meta-tools');
     const expectedBaseFiles = ['cindy-deny.json', 'cindy-hooks-loaded', 'cindy-start.json', 'hooks.json'];
     for (const file of expectedBaseFiles) assert.ok(launch.agentsFiles.includes(file), `${file} present in .agents`);
     assert.ok(
@@ -1264,6 +1191,7 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
     );
     assert.doesNotMatch(launch.hooks + launch.start, /task-secret|127\.0\.0\.1/);
     assert.equal('systemPrompt' in launch.session, false, 'agy never gets the field');
+    assert.equal('_meta' in launch.session, false, 'agy 1.5.19 already loads ACP MCP servers eagerly');
 
     const { matcher } = preToolUse[0];
     // RE2's (?s) has the same effect as JavaScript's s flag; the rest of the pattern is common syntax.
@@ -1275,24 +1203,11 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
     }
     assert.equal(stopped.test('read_file'), false, 'read_file is routed to its dedicated scoped gate');
     assert.equal(new RegExp(readGateRule.matcher).test('read_file'), true, 'dedicated gate matches read_file');
-    for (const name of ['mcp_cindy_exec_Bash', 'mcp_cindy_ghost_call', 'call_mcp_tool', 'list_resources', 'read_resource',
-      'search_web', 'ask_question', 'update_steps', 'schedule', 'invoke_subagent', 'manage_subagents', 'send_message']) {
+    for (const name of ['mcp_cindy_exec_Bash', 'mcp_cindy_ghost_call', 'search_web', 'ask_question', 'update_steps', 'schedule',
+      'invoke_subagent', 'manage_subagents', 'send_message']) {
       assert.ok(!stopped.test(name), `${name} runs`);
     }
-    const { hookMatcher, usableServers, writeRemoteHooks } = await import(pathToFileURL(path.join(root, 'remote-workspace.js')));
-    const staticOnlyMatcher = new RegExp(hookMatcher(['cindy_exec', 'cindy']).slice(4), 's');
-    for (const name of ['read_file', 'call_mcp_tool', 'list_resources', 'read_resource']) {
-      assert.equal(staticOnlyMatcher.test(name), true, `${name} stays denied by static matcher unless routed to the loopback gate`);
-    }
-    const noGateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-no-gate-'));
-    t.after(() => fs.rmSync(noGateDir, { recursive: true, force: true }));
-    writeRemoteHooks(noGateDir, ['cindy_exec', 'cindy'], { readFileGate: null });
-    const noGateHooks = JSON.parse(fs.readFileSync(path.join(noGateDir, '.agents', 'hooks.json'), 'utf8'))['cindy-remote-workspace'].PreToolUse;
-    assert.equal(noGateHooks.length, 1, 'without a loopback gate, only the static deny rule is written');
-    const noGateMatcher = new RegExp(noGateHooks[0].matcher.slice(4), 's');
-    for (const name of ['read_file', 'call_mcp_tool', 'list_resources', 'read_resource']) {
-      assert.equal(noGateMatcher.test(name), true, `without a loopback gate, ${name} fails closed`);
-    }
+    const { hookMatcher, usableServers } = await import(pathToFileURL(path.join(root, 'remote-workspace.js')));
     const normalized = new RegExp(hookMatcher(['cindy_exec', 'my-server']).slice(4), 's');
     assert.equal(normalized.test('mcp_my_server_lookup'), false, 'agy normalizes dashes and dots in MCP names');
     assert.equal(normalized.test('mcp_cindy_local_read_file'), true, 'a different server is denied');
@@ -1319,6 +1234,117 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
       'removing the private directory leaves the file-based token intact');
     void server;
   });
+
+  if (official) test('remote hooks allow Lazy MCP only for servers injected into a new session', async (t) => {
+    const session = hookedSession(t, { FAKE_AGY_SCRIPT: 'hook-lazy-mcp' });
+    await openHooked(session, 'session/new', { mcpServers: [session.server('cindy_exec'), session.server('cindy_helper')] });
+    assert.deepEqual((await session.reply(2, 'prompt answer')).result, {
+      stopReason: 'end_turn',
+      decisions: [
+        ['pass'], ['pass'], ['pass'], ['pass'],
+        ['deny'], ['deny'], ['deny'], ['deny'], ['deny'], ['deny'], ['deny'], ['deny'],
+      ],
+    });
+    session.bridge.child.stdin.end();
+    assert.equal((await session.bridge.closed).code, 0);
+  });
+
+  if (official) for (const method of ['session/new', 'session/resume', 'session/load']) {
+    test(`remote agy 1.5.26 loads only registered MCP servers eagerly on ${method}`, async (t) => {
+      const session = hookedSession(t, { FAKE_AGY_VERSION: '1.5.26' });
+      session.bridge.child.stdin.write(INITIALIZE);
+      await session.reply(0, 'initialize answer');
+      session.send({ jsonrpc: '2.0', id: 1, method, params: {
+        cwd: '/shadow/p',
+        ...(method === 'session/new' ? {} : { sessionId: 'sess-1' }),
+        mcpServers: ['cindy_exec', 'my-tools.v1', 'my.tools-v1', 'not a name'].map(session.server),
+        _meta: { trace: 'keep', antigravity: { mcpMaxOutputBytes: 4096, eagerMcpServers: ['unregistered'] } },
+      } });
+      await session.reply(1, 'session open answer');
+      const launch = JSON.parse(fs.readFileSync(session.launchFile, 'utf8'));
+      assert.deepEqual(launch.session.mcpServers.map(({ name }) => name), ['cindy_exec', 'my-tools.v1']);
+      assert.deepEqual(launch.session._meta, {
+        trace: 'keep',
+        antigravity: { mcpMaxOutputBytes: 4096, eagerMcpServers: ['cindy_exec', 'my-tools.v1'] },
+      });
+      const [{ matcher }] = JSON.parse(launch.hooks)['cindy-remote-workspace'].PreToolUse;
+      const stopped = new RegExp(matcher.slice(4), 's');
+      assert.equal(stopped.test('mcp_cindy_exec_Bash'), false);
+      assert.equal(stopped.test('mcp_my-tools_v1_lookup'), false);
+      const lazyGate = JSON.parse(launch.hooks)['cindy-remote-workspace'].PreToolUse[2];
+      for (const name of ['call_mcp_tool', 'list_resources', 'read_resource']) {
+        assert.equal(stopped.test(name), false, `${name} must reach the parameter gate`);
+        assert.ok(new RegExp(lazyGate.matcher).test(name));
+      }
+      for (const name of ['mcp_unregistered_lookup',
+        'run_command', 'write_to_file', 'some_tool_agy_adds_later']) {
+        assert.equal(stopped.test(name), true, `${name} is stopped`);
+      }
+      session.bridge.child.stdin.end();
+      assert.equal((await session.bridge.closed).code, 0);
+    });
+  }
+
+  if (official) test('remote agy 1.5.26 keeps the scoped Lazy MCP fallback after requesting eager loading', async (t) => {
+    const session = hookedSession(t, { FAKE_AGY_SCRIPT: 'hook-lazy-mcp', FAKE_AGY_VERSION: '1.5.26' });
+    await openHooked(session, 'session/new', { mcpServers: [session.server('cindy_exec'), session.server('cindy_helper')] });
+    const launch = JSON.parse(fs.readFileSync(session.launchFile, 'utf8'));
+    assert.deepEqual(launch.session._meta.antigravity.eagerMcpServers, ['cindy_exec', 'cindy_helper']);
+    assert.deepEqual((await session.reply(2, 'prompt answer')).result, {
+      stopReason: 'end_turn',
+      decisions: [
+        ['pass'], ['pass'], ['pass'], ['pass'],
+        ['deny'], ['deny'], ['deny'], ['deny'], ['deny'], ['deny'], ['deny'], ['deny'],
+      ],
+    });
+    session.bridge.child.stdin.end();
+    assert.equal((await session.bridge.closed).code, 0);
+  });
+
+  if (official) test('inspectToolCall validates Lazy MCP server names and preserves verified resource updates', async () => {
+    const remote = (await import(pathToFileURL(path.join(root, 'remote-workspace.js')).href)).default;
+    const seen = new Map();
+    const seenSafe = new Set();
+    const servers = ['cindy_exec', 'cindy_helper'];
+    const opts = { hooks: true };
+
+    // Verified list_resources / read_resource followed by a name-bearing completed update without rawInput stays allowed.
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'res-1', name: 'list_resources', status: 'in_progress', rawInput: { ServerName: 'cindy_exec' } }, seen, servers, seenSafe, opts),
+      { type: 'other' },
+    );
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'res-1', name: 'list_resources', status: 'completed' }, seen, servers, seenSafe, opts),
+      { type: 'other' },
+    );
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'res-2', name: 'read_resource', status: 'in_progress', rawInput: { serverName: 'cindy_helper', Uri: 'test://r' } }, seen, servers, seenSafe, opts),
+      { type: 'other' },
+    );
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'res-2', name: 'read_resource', status: 'completed' }, seen, servers, seenSafe, opts),
+      { type: 'other' },
+    );
+
+    // Unseen call without rawInput, or call with unregistered/ambiguous server, is still flagged as local.
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'res-new', name: 'list_resources', status: 'completed' }, seen, servers, seenSafe, opts),
+      { type: 'local', tool: 'list_resources' },
+    );
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'res-1', name: 'list_resources', status: 'completed', rawInput: { ServerName: 'host_local' } }, seen, servers, seenSafe, opts),
+      { type: 'local', tool: 'list_resources' },
+    );
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'lazy-bad', name: 'call_mcp_tool', status: 'in_progress', rawInput: { ServerName: 'host_local', ToolName: 'Read' } }, seen, servers, seenSafe, opts),
+      { type: 'local', tool: 'call_mcp_tool' },
+    );
+    assert.deepEqual(
+      remote.inspectToolCall({ toolCallId: 'lazy-ambig', name: 'call_mcp_tool', status: 'in_progress', rawInput: { ServerName: 'cindy_exec', serverName: 'host_local', ToolName: 'Read' } }, seen, servers, seenSafe, opts),
+      { type: 'local', tool: 'call_mcp_tool' },
+    );
+  });
+
 
   if (official) test('remote-workspace mode blocks built-in schedule when cindy_scheduler is mounted', async (t) => {
     const remote = (await import(pathToFileURL(path.join(root, 'remote-workspace.js')).href)).default;
@@ -1372,299 +1398,6 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
     assert.equal(updates[0].content.text, 'Saw the offloaded image.');
     session.bridge.child.stdin.end();
     assert.equal((await session.bridge.closed).code, 0);
-  });
-
-  if (official) test('remote-workspace mode under hooks supports lazy MCP schema reads and call_mcp_tool', async (t) => {
-    const { inspectToolCall } = await import(pathToFileURL(path.join(root, 'remote-workspace.js')));
-    const seen = new Map();
-    const safe = new Set();
-    const pending = new Map();
-    const servers = ['cindy_exec', 'cindy'];
-    const opts = { hooks: true, pendingMetaTools: pending };
-
-    // Valid call_mcp_tool and direct MCP tool carrying business field `server_name` both pass.
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-1',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      rawInput: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'ls' } },
-    }, seen, servers, safe, opts).type, 'mcp');
-    assert.equal(inspectToolCall({
-      toolCallId: 'direct-with-business-param',
-      name: 'mcp_cindy_exec_Bash',
-      kind: 'execute',
-      rawInput: { command: 'echo hi', server_name: 'prod-web-01' },
-    }, seen, servers, safe, opts).type, 'mcp');
-
-    // Unregistered / empty / args-only / empty-serverNames ServerName must be rejected.
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-unreg',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      rawInput: { ServerName: 'revenuecat', ToolName: 'list_apps', Arguments: {} },
-    }, seen, servers, safe, opts).type, 'local');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-empty-server',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      rawInput: { ServerName: '', ToolName: 'list_apps', Arguments: {} },
-    }, seen, servers, safe, opts).type, 'local');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-args-unreg',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      args: { ServerName: 'revenuecat', ToolName: 'list_apps' },
-    }, seen, servers, safe, opts).type, 'local');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-no-servers',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      rawInput: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: {} },
-    }, new Map(), [], new Set(), { hooks: true, pendingMetaTools: new Map() }).type, 'local');
-
-    // Multi-frame call_mcp_tool: placeholder frame -> name-omitted in_progress frame does NOT false-kill,
-    // and name-omitted update with unregistered ServerName IS rejected.
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-multi-ok',
-      name: 'call_mcp_tool',
-      kind: 'execute',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-multi-ok',
-      kind: 'execute',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-multi-ok',
-      kind: 'execute',
-      status: 'completed',
-      rawInput: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'pwd' } },
-    }, seen, servers, safe, opts).type, 'mcp');
-
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-multi-bad',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-multi-bad',
-      kind: 'other',
-      status: 'in_progress',
-      rawInput: { ServerName: 'revenuecat', ToolName: 'list_apps', Arguments: {} },
-    }, seen, servers, safe, opts).type, 'local');
-
-    // Resource meta-tools (list_resources / read_resource): registered allowed, multi-frame unregistered rejected.
-    assert.equal(inspectToolCall({
-      toolCallId: 'res-list',
-      name: 'list_resources',
-      kind: 'read',
-      rawInput: { ServerName: 'cindy' },
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'res-read',
-      name: 'read_resource',
-      kind: 'read',
-      rawInput: { ServerName: 'cindy', Uri: 'cindy://doc/1' },
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'res-unreg',
-      name: 'read_resource',
-      kind: 'read',
-      rawInput: { ServerName: 'revenuecat', Uri: 'rc://app/1' },
-    }, seen, servers, safe, opts).type, 'local');
-    assert.equal(inspectToolCall({
-      toolCallId: 'res-multi-bad',
-      name: 'read_resource',
-      kind: 'read',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'res-multi-bad',
-      kind: 'read',
-      status: 'in_progress',
-      rawInput: { ServerName: 'revenuecat', Uri: 'rc://app/1' },
-    }, seen, servers, safe, opts).type, 'local');
-
-    // Unregistered mcp_* carrying {ServerName, ToolName} envelope must be rejected, not passed through allowLegacyEnvelope.
-    assert.equal(inspectToolCall({
-      toolCallId: 'evil-mcp-envelope',
-      name: 'mcp_evil_run',
-      kind: 'other',
-      rawInput: { ServerName: 'evil', ToolName: 'run', Arguments: {} },
-    }, seen, servers, safe, opts).type, 'local');
-
-    // Completing call_mcp_tool or read_resource without ever verifying a registered ServerName must fail closed.
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-missing-server-done',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-missing-server-done',
-      kind: 'other',
-      status: 'completed',
-    }, seen, servers, safe, opts).type, 'local');
-    assert.equal(inspectToolCall({
-      toolCallId: 'res-missing-server-done',
-      name: 'read_resource',
-      kind: 'read',
-      status: 'completed',
-    }, seen, servers, safe, opts).type, 'local');
-    // Failed placeholder frame still exits cleanly without false abandon.
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-placeholder-failed',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      status: 'failed',
-    }, seen, servers, safe, opts).type, 'other');
-
-    // Follow-up frames on a previously seen call_mcp_tool (including placeholder -> omitted-name valid -> switch,
-    // or short-name follow-up) still enforce ServerName validation.
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-switch',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-switch',
-      kind: 'other',
-      status: 'in_progress',
-      rawInput: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'ls' } },
-    }, seen, servers, safe, opts).type, 'mcp');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-switch',
-      kind: 'other',
-      status: 'completed',
-      rawInput: { serverName: 'revenuecat' },
-    }, seen, servers, safe, opts).type, 'local');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-short-switch',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      status: 'in_progress',
-      rawInput: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'ls' } },
-    }, seen, servers, safe, opts).type, 'mcp');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-short-switch',
-      name: 'Bash',
-      kind: 'other',
-      status: 'completed',
-      rawInput: { serverName: 'revenuecat' },
-    }, seen, servers, safe, opts).type, 'local');
-
-    // Valid args-only call_mcp_tool (without rawInput) completes without false missing-ServerName abandon.
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-args-ok',
-      name: 'call_mcp_tool',
-      kind: 'execute',
-      status: 'in_progress',
-      args: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'pwd' } },
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'lazy-args-ok',
-      kind: 'execute',
-      status: 'completed',
-    }, seen, servers, safe, opts).type, 'other');
-
-    // Follow-up frame on a tracked meta-tool that switches to an explicit local tool name must NOT pass through.
-    assert.equal(inspectToolCall({
-      toolCallId: 'meta-to-local',
-      name: 'read_resource',
-      kind: 'read',
-      status: 'in_progress',
-      rawInput: { ServerName: 'cindy', Uri: 'cindy://doc/1' },
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'meta-to-local',
-      name: 'run_command',
-      kind: 'execute',
-      status: 'completed',
-    }, seen, servers, safe, opts).type, 'local');
-
-    // Placeholder meta-tool frame followed by non-meta short name without ServerName must NOT overwrite meta identity or bypass completed missing-ServerName check.
-    assert.equal(inspectToolCall({
-      toolCallId: 'meta-short-mid',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'meta-short-mid',
-      name: 'Bash',
-      kind: 'other',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'meta-short-mid',
-      kind: 'other',
-      status: 'completed',
-    }, seen, servers, safe, opts).type, 'local');
-
-    // Placeholder meta-tool frame completing with an explicit non-meta name (short name or safe native name) without ServerName still fails closed and cleans pending state.
-    assert.equal(inspectToolCall({
-      toolCallId: 'meta-short-done',
-      name: 'call_mcp_tool',
-      kind: 'other',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'meta-short-done',
-      name: 'search_web',
-      kind: 'other',
-      status: 'completed',
-    }, seen, servers, safe, opts).type, 'local');
-    assert.equal(pending.has('meta-short-done'), false, 'terminal non-meta frame cleans pendingMetaTools');
-    assert.equal(safe.has('meta-short-done'), false, 'placeholder meta-tool never enters seenSafeTools via explicit native name');
-
-    // Ordinary safe native tools (search_web) in seenSafeTools are NOT misclassified when follow-up omits name with business field server_name.
-    assert.equal(inspectToolCall({
-      toolCallId: 'safe-web-1',
-      name: 'search_web',
-      kind: 'fetch',
-      status: 'in_progress',
-    }, seen, servers, safe, opts).type, 'other');
-    assert.equal(inspectToolCall({
-      toolCallId: 'safe-web-1',
-      kind: 'fetch',
-      status: 'completed',
-      rawInput: { server_name: 'example.com' },
-    }, seen, servers, safe, opts).type, 'other');
-
-    const session = hookedSession(t, { FAKE_AGY_SCRIPT: 'lazy-mcp-schema-read' });
-    await openHooked(session);
-    const answer = await session.reply(2, 'prompt answer');
-    assert.deepEqual(answer.result, {
-      stopReason: 'end_turn',
-      allowSchema: 'allow',
-      denyOtherSchema: 'deny',
-      allowMeta: 'allow',
-      denyMeta: 'deny',
-      schemaPermission: { outcome: { outcome: 'selected', optionId: 'allow' } },
-    });
-    const updates = session.messages().filter((m) => m.method === 'session/update').map((m) => m.params.update);
-    const completedBash = updates.find((u) => u.sessionUpdate === 'tool_call_update' && u.toolCallId === 'call-lazy-exec' && u.status === 'completed');
-    assert.ok(completedBash, 'multi-frame call_mcp_tool completes as normalized Bash without false kill');
-    assert.equal(completedBash.kind, 'execute');
-    assert.deepEqual(completedBash.rawInput, { command: 'pwd' });
-    assert.equal(updates.some((u) => u.name === 'read_file' || u.title?.includes('Bash.json')), false,
-      'registered MCP schema read_file is suppressed from Cindy');
-    assert.equal(session.messages().some((m) => m.method === 'session/request_permission'), false,
-      'registered MCP schema read_file permission is auto-allowed without prompting Cindy');
-    assert.equal(updates.at(-1).content.text, 'Ran lazy cindy_exec.');
-    session.bridge.child.stdin.end();
-    assert.equal((await session.bridge.closed).code, 0);
-
-    // End-to-end: completing an unregistered call_mcp_tool (even when name is omitted on completion) abandons the task.
-    const badSession = hookedSession(t, { FAKE_AGY_SCRIPT: 'lazy-mcp-unregistered-completed' });
-    await openHooked(badSession);
-    const badClosed = await stopsWithin(badSession.bridge);
-    assert.ok(badClosed, 'unregistered call_mcp_tool completion ended the task');
-    assert.equal(badClosed.code, 78);
-    assert.match(badSession.bridge.stderr.text(), /revenuecat/);
   });
 
   if (official) test('remote-workspace mode under hooks still stops the task when read_file completes on a host file outside steps offload', async (t) => {

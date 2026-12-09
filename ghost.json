@@ -2,9 +2,9 @@
   "schemaVersion": 3,
   "id": "agy-acp",
   "name": "Antigravity",
-  "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer.",
-  "version": "0.7.11",
-  "releaseNotes": "远程工作区适配 agy 1.5.26 Lazy MCP（放行 call_mcp_tool / list_resources / read_resource，并扩展 read_file 门禁与 relay 校验按本次任务 serverNames 放行 MCP schema 文件）；移除在 Lazy 模式下已失效/负收益的本地 MCP 预算代理与设置项。",
+  "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer. Remote and shared tasks use the Cindy tools provided for the task.",
+  "version": "0.7.12",
+  "releaseNotes": "同步官方上游至 ebf2fd9（510c6a5 + #563）：移除本地自研远程 Lazy MCP 门禁与 schema read_file 放行，替换为官方 lazyMcpServerName 校验与 agy >= 1.5.26 远程会话 _meta.antigravity.eagerMcpServers 直载；保留本地移除 mcp-budget 代理与 5 项自有增强。",
   "minCindyVersion": "0.1.148",
   "icon": "icon.png",
   "locales": {

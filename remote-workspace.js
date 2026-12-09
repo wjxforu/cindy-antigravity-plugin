@@ -54,16 +54,15 @@
  *    every subagent of it (whose own tool calls agy still does not report). When several hooks
  *    answer, `deny` wins over `allow`, so a hook of the user's own cannot let a tool through.
  *  - A hook that fails (non-zero exit, timeout, output that is not JSON) also stops the tool, but a
- *    hook that prints nothing lets it run. The hook therefore only prints a file of this launch
+ *    hook that prints nothing lets it run. The static deny hook prints a file of this launch
  *    whose content is fixed (`cat`, run in `.agents/`, where agy runs hooks on macOS and Linux);
  *    without the file `cat` fails and the tool is stopped. On Windows agy runs a hook with `cmd /c`,
  *    which has no `cat` or `:`, so the commands there are `type` and `type nul >` (checked on
- *    Windows 11 with agy 1.5.19: same output, exit code 1 for a missing file). No program of the
- *    plugin runs: in Cindy this entry runs inside Cindy's own process, which cannot run a script,
- *    and the computer may have no Node.
+ *    Windows 11 with agy 1.5.19: same output, exit code 1 for a missing file).
  *  - The hook's `matcher` is matched against the whole tool name. It is built to match every name
  *    except the tools of this task's MCP servers (`mcp_<server>_…`) and agy's own tools that touch
- *    no computer, so a tool agy adds later is stopped as well.
+ *    no computer. Separate checks handle offloaded reads and Lazy MCP dispatch: the latter only
+ *    passes calls to server names from the session request, with agy's usual permissions.
  *  - Rule text (`AGENTS.md`) would expand `@[label](path)` into a file of this computer, so the
  *    instructions come from a `SessionStart` hook instead, whose text agy does not expand. It runs
  *    at the first prompt of a new session (not on resume, where the text is already in the
@@ -106,11 +105,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {
+  LAZY_MCP_TOOLS,
   adaptAgyNativeToolUpdate,
   clientSupportsElicitationForm,
   completeInitializeResult,
   isObject,
   isSessionOpen,
+  lazyMcpServerName,
   mcpToolPrefixes,
   normalizedServerName,
   normalizeMcpToolCall,
@@ -122,10 +123,6 @@ const { createRequestUsageRelay } = require('./agy-request-usage.js');
 const { attachReferencePricesToMessage } = require('./agy-reference-prices.js');
 const { CLOSE_BUDGET_MS, warmMcpServers } = require('./mcp-warmup.js');
 const {
-  MCP_CALL_TOOL,
-  MCP_META_TOOLS,
-  MCP_META_TOOL_MATCHER,
-  MCP_RESOURCE_TOOLS,
   READ_FILE_TOOL,
   createReadFileGate,
   detectReadGateRunner,
@@ -153,10 +150,11 @@ const SCHEDULE_TOOL = 'schedule';
 const FULL_TOOLS = Object.freeze([
   ...BASIC_TOOLS, SCHEDULE_TOOL, 'invoke_subagent', 'manage_subagents', 'send_message',
 ]);
-const MCP_RESOURCE_TOOL_SET = new Set(MCP_RESOURCE_TOOLS);
 const SUBAGENT_TOOL = 'invoke_subagent';
 /** First agy version the hooks were checked against; an older agy runs under the restricted agent. */
 const HOOKS_MIN_VERSION = Object.freeze([1, 5, 19]);
+/** agy defaults ACP-supplied MCP servers to lazy loading from this version. */
+const LAZY_MCP_MIN_VERSION = Object.freeze([1, 5, 26]);
 /** The built-in subagent type that keeps the session's MCP servers (checked against agy 1.5.19). */
 const HOOKS_SUBAGENT_TYPE = 'self';
 const HOOK_NAME = 'cindy-remote-workspace';
@@ -493,7 +491,7 @@ function remoteInstructions(serverNames, { subagentType = null, instructions = '
     '- Use the workspace path given in the conversation for file paths and as the directory of commands. Paths on this computer mean nothing for the project.',
     '- Search files with Bash (rg, find, ls). Read a file before you edit it, and make the smallest change that does the job.',
     ...(offloadedRead
-      ? [`- If an MCP tool offloads an image, video, or long output to a local file under \`.system_generated/steps/\` (for example \`[Resource offloaded to file:///.../.system_generated/steps/.../media_0.png]\`), or to read a lazy MCP tool schema file under \`mcp/<serverName>/\`, call \`${READ_FILE_TOOL}\` on that exact path. Never use \`${READ_FILE_TOOL}\` for project files or any other path; all project files go through \`${EXEC_SERVER}\`.`]
+      ? [`- If an MCP tool offloads an image, video, or long output to a local file under \`.system_generated/steps/\` (for example \`[Resource offloaded to file:///.../.system_generated/steps/.../media_0.png]\`), call \`${READ_FILE_TOOL}\` on that exact offloaded path to inspect it. Never use \`${READ_FILE_TOOL}\` for project files or any other path; all project files go through \`${EXEC_SERVER}\`.`]
       : []),
     ...(hasScheduler
       ? [`- Do not use Antigravity's built-in \`${SCHEDULE_TOOL}\` tool to wait or poll: it keeps the current Cindy turn open and blocks queued user messages and callbacks. End the turn to wait for callbacks from other tasks, or use \`${SCHEDULER_SERVER}\` for timers and recurring checks.`]
@@ -635,8 +633,8 @@ function hookCommands(platform = process.platform) {
  * The hooks of a session under the default agent (see the top of this file): `PreToolUse` prints a
  * fixed `deny` for every tool `hookMatcher` names (and a dedicated `deny` for `schedule` when
  * `cindy_scheduler` is mounted so a single turn cannot stay open and starve Cindy's queue),
- * `SessionStart` prints the instructions and leaves the marker. Both only print files written here,
- * from `.agents/`, where agy runs them.
+ * `SessionStart` prints the instructions and leaves the marker. The scoped checks use the per-launch
+ * loopback gate from `.agents/`, where agy runs the hooks.
  */
 function writeRemoteHooks(dir, serverNames, { instructions = '', platform = process.platform, readFileGate = null } = {}) {
   const agents = path.join(dir, '.agents');
@@ -654,29 +652,23 @@ function writeRemoteHooks(dir, serverNames, { instructions = '', platform = proc
   });
   fs.writeFileSync(path.join(agents, HOOK_START_FILE), `${JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: text } }] })}\n`, 'utf8');
   const commands = hookCommands(platform);
-  const gatedTools = hasReadGate
-    ? [READ_FILE_TOOL, ...(serverNames.length > 0 ? MCP_META_TOOLS : [])]
-    : [];
   const preToolUse = [{
-    matcher: hookMatcher(serverNames, gatedTools.length ? { allowHookedTools: gatedTools } : undefined),
+    matcher: hookMatcher(serverNames, hasReadGate ? { allowHookedTools: [READ_FILE_TOOL, ...LAZY_MCP_TOOLS] } : undefined),
     hooks: [{ type: 'command', command: commands.preToolUse, timeout: HOOK_TIMEOUT_SECONDS }],
   }];
   if (hasReadGate) {
-    const readCommand = writeReadGateHookAssets(agents, {
+    const gateCommands = writeReadGateHookAssets(agents, {
       ...readFileGate,
       denyFile: HOOK_DENY_FILE,
       platform,
     });
     preToolUse.push({
       matcher: `^${READ_FILE_TOOL}$`,
-      hooks: [{ type: 'command', command: readCommand, timeout: HOOK_TIMEOUT_SECONDS }],
+      hooks: [{ type: 'command', command: gateCommands.readFile, timeout: HOOK_TIMEOUT_SECONDS }],
+    }, {
+      matcher: `^(?:${LAZY_MCP_TOOLS.join('|')})$`,
+      hooks: [{ type: 'command', command: gateCommands.lazyMcp, timeout: HOOK_TIMEOUT_SECONDS }],
     });
-    if (serverNames.length > 0) {
-      preToolUse.push({
-        matcher: MCP_META_TOOL_MATCHER,
-        hooks: [{ type: 'command', command: readCommand, timeout: HOOK_TIMEOUT_SECONDS }],
-      });
-    }
   }
   if (hasScheduler) {
     preToolUse.push({
@@ -726,132 +718,35 @@ function foreignSubagent(toolCall) {
   return type === AGENT_NAME ? null : `${SUBAGENT_TOOL} ${type || '(no type)'}`;
 }
 
-function extractRequestedMcpServer(toolCall) {
-  const sources = [];
-  if (isObject(toolCall.rawInput)) sources.push(toolCall.rawInput);
-  if (isObject(toolCall.args)) sources.push(toolCall.args);
-  let found = null;
-  let present = false;
-  for (const source of sources) {
-    for (const key of ['ServerName', 'serverName', 'server_name']) {
-      if (source[key] === undefined || source[key] === null) continue;
-      present = true;
-      if (typeof source[key] !== 'string' || !source[key]) {
-        return { present: true, server: null, invalid: true };
-      }
-      if (found !== null && found !== source[key]) {
-        return { present: true, server: null, invalid: true };
-      }
-      found = source[key];
-    }
-  }
-  return { present, server: found, invalid: false };
-}
-
-function rememberBounded(collection, key, value, max = 2_000) {
-  if (!key || !collection) return;
-  if (collection instanceof Map) {
-    if (collection.size >= max && !collection.has(key)) collection.delete(collection.keys().next().value);
-    collection.set(key, value);
-    return;
-  }
-  if (collection.size >= max && !collection.has(key)) collection.delete(collection.values().next().value);
-  collection.add(key);
-}
-
-function hasExactMcpEnvelope(toolCall) {
-  const input = isObject(toolCall.rawInput) ? toolCall.rawInput : null;
-  const args = isObject(toolCall.args) ? toolCall.args : null;
-  return Boolean(
-    (input && 'ServerName' in input && 'ToolName' in input)
-    || (args && 'ServerName' in args && 'ToolName' in args),
-  );
-}
-
 /**
  * Keep the remote restriction on native file and command tools after normalizing MCP calls. Under
  * hooks (`options.hooks`) any subagent type may run: the hooks hold its tools in as well.
  */
 function inspectToolCall(toolCall, seen, serverNames = [], seenSafeTools = null, options = {}) {
   if (!isObject(toolCall)) return { type: 'other' };
-  const id = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : null;
-  const name = typeof toolCall.name === 'string' ? toolCall.name : '';
-  const terminal = toolCall.status === 'completed' || toolCall.status === 'failed';
-  const pendingMetaTools = options.pendingMetaTools instanceof Map ? options.pendingMetaTools : null;
-  const knownMeta = id && pendingMetaTools ? pendingMetaTools.get(id) : null;
-  const isMetaName = name === MCP_CALL_TOOL || MCP_RESOURCE_TOOL_SET.has(name);
-  const isKnownMetaTool = Boolean(knownMeta)
-    && (knownMeta.tool === MCP_CALL_TOOL || MCP_RESOURCE_TOOL_SET.has(knownMeta.tool));
-  // Only an explicit meta-tool name or an omitted-name continuation of a tracked meta-tool may use the
-  // meta-tool pass-through; a frame carrying another explicit tool name (e.g. `run_command`) never does.
-  const isMetaContinuation = isMetaName || (!name && isKnownMetaTool);
-  const exactEnvelope = hasExactMcpEnvelope(toolCall);
-  const isEnvelopeCheck = isMetaName || exactEnvelope || Boolean(knownMeta);
-  const serverInfo = isEnvelopeCheck ? extractRequestedMcpServer(toolCall) : { present: false, server: null, invalid: false };
-
-  // Any meta-tool or legacy MCP envelope carrying a ServerName must target a registered server of this task.
-  if (serverInfo.present) {
-    if (serverInfo.invalid || !serverInfo.server || !serverNames.includes(serverInfo.server)) {
-      if (id) {
-        if (pendingMetaTools) pendingMetaTools.delete(id);
-        if (seen) seen.delete(id);
-      }
-      return {
-        type: 'local',
-        tool: `${name || knownMeta?.tool || 'mcp'} (${serverInfo.server || 'invalid'})`,
-      };
-    }
-  }
-
   const mcpCall = normalizeMcpToolCall(toolCall, seen, serverNames, {
     allowLegacyEnvelope: true, toolIdentity: remoteToolIdentity,
   });
-  if (mcpCall) {
-    if (id && pendingMetaTools) {
-      if (terminal) {
-        pendingMetaTools.delete(id);
-      } else if (isMetaName || exactEnvelope || knownMeta) {
-        // Keep envelope identity across all non-terminal frames even after `seen` adopts the call,
-        // so later frames omitting `name` or carrying short names still enforce ServerName validation.
-        rememberBounded(pendingMetaTools, id, { tool: knownMeta?.tool || name || MCP_CALL_TOOL, verified: true });
-      }
-    }
-    return { type: 'mcp', toolCall: mcpCall };
-  }
+  if (mcpCall) return { type: 'mcp', toolCall: mcpCall };
   const subagent = options.hooks ? null : foreignSubagent(toolCall);
   if (subagent) return { type: 'local', tool: subagent };
-
-  if (isMetaContinuation) {
-    const metaName = knownMeta?.tool || name;
-    if (serverNames.length === 0) {
-      if (id && pendingMetaTools) pendingMetaTools.delete(id);
-      return { type: 'local', tool: metaName };
+  const id = typeof toolCall.toolCallId === 'string' ? toolCall.toolCallId : null;
+  const name = typeof toolCall.name === 'string' ? toolCall.name : '';
+  const lazy = options.hooks && LAZY_MCP_TOOLS.includes(name);
+  if (lazy) {
+    const input = toolCall.rawInput ?? toolCall.args;
+    const verifiedEarlier = input === undefined && Boolean(id && seenSafeTools && seenSafeTools.has(id));
+    if (!verifiedEarlier && !serverNames.includes(lazyMcpServerName(input))) {
+      return { type: 'local', tool: name };
     }
-    const verified = Boolean(knownMeta?.verified || serverInfo.present);
-    if (toolCall.status === 'failed') {
-      if (id && pendingMetaTools) pendingMetaTools.delete(id);
-      return { type: 'other' };
-    }
-    if (toolCall.status === 'completed') {
-      if (id && pendingMetaTools) pendingMetaTools.delete(id);
-      return verified ? { type: 'other' } : { type: 'local', tool: `${metaName} (missing ServerName)` };
-    }
-    rememberBounded(pendingMetaTools, id, { tool: metaName, verified });
-    return { type: 'other' };
   }
-
-  if (isKnownMetaTool) {
-    if (terminal && id && pendingMetaTools) pendingMetaTools.delete(id);
-    if (toolCall.status === 'completed' && !knownMeta.verified) {
-      return { type: 'local', tool: `${knownMeta.tool} (missing ServerName)` };
+  if (lazy || REMOTE_SAFE_NATIVE_TOOLS.has(name)) {
+    if (id && seenSafeTools) {
+      if (seenSafeTools.size >= 2_000 && !seenSafeTools.has(id)) {
+        seenSafeTools.delete(seenSafeTools.values().next().value);
+      }
+      seenSafeTools.add(id);
     }
-    const kind = typeof toolCall.kind === 'string' ? toolCall.kind : '';
-    if (LOCAL_TOOL_NAMES.has(name) || LOCAL_KINDS.has(kind)) return { type: 'local', tool: name || kind };
-    return { type: 'other' };
-  }
-
-  if (REMOTE_SAFE_NATIVE_TOOLS.has(name)) {
-    rememberBounded(seenSafeTools, id);
     return { type: 'other' };
   }
   if (!name && id && seenSafeTools && seenSafeTools.has(id)) return { type: 'other' };
@@ -916,7 +811,6 @@ function startRemoteWorkspace(agyPath, host) {
   let agentExited = false;
   let sessionRequest = null;
   let activeSessionId = null;
-  let serverNames = [];
   let warmup = null;
   /** Ends the warmed sessions agy has not taken over; finish() waits for the same promise. */
   let warmupRelease = null;
@@ -925,6 +819,7 @@ function startRemoteWorkspace(agyPath, host) {
     return warmupRelease || Promise.resolve();
   };
   const appDataDir = sourceAppDataDir(host);
+  let serverNames = [];
   let readGate = null;
   let readGateConfig = null;
   const releaseReadGate = () => {
@@ -940,12 +835,12 @@ function startRemoteWorkspace(agyPath, host) {
       readGate = createReadFileGate({
         getAppDataDir: () => appDataDir,
         getActiveSessionId: () => activeSessionId,
-        getAllowedMcpServers: () => serverNames,
+        getServerNames: () => serverNames,
         denyReason: HOOK_DENY_REASON,
         runner: readGateRunner,
       });
     } else {
-      process.stderr.write('[agy-acp] No curl or node helper was found for the scoped PreToolUse gate; native read_file and MCP meta-tools stay blocked.\n');
+      process.stderr.write('[agy-acp] No curl or node helper was found for the remote tool gate; Lazy MCP and native read_file stay blocked.\n');
     }
   }
   let finished = false;
@@ -957,7 +852,6 @@ function startRemoteWorkspace(agyPath, host) {
   const seenCalls = new Map();
   const seenSteps = new Map();
   const seenSafeTools = new Set();
-  const pendingMetaTools = new Map();
   const steering = createSteeringRelay();
   /** The session runs under the default agent and the hooks (instead of the restricted agent). */
   let hooked = false;
@@ -967,18 +861,13 @@ function startRemoteWorkspace(agyPath, host) {
   let promptSent = false;
   /** Under hooks: calls of agy's own tools that its hook stopped, not passed on to Cindy. */
   const heldLocalCalls = new Map();
-  /** Under hooks: verified session-scoped `read_file` calls on offloaded step files or registered MCP schemas, suppressed from Cindy. */
+  /** Under hooks: verified session-scoped `read_file` calls on agy's offloaded step files, suppressed from Cindy. */
   const allowedOffloadReads = new Set();
   const isAllowedOffloadRead = (toolCall) => {
     if (!hooked || !readGateConfig || !activeSessionId) return false;
     const filePath = extractAcpReadFilePath(toolCall);
     if (!filePath) return false;
-    return isAllowedOffloadedReadPath({
-      filePath,
-      appDataDir,
-      activeSessionId,
-      allowedMcpServers: serverNames,
-    });
+    return isAllowedOffloadedReadPath({ filePath, appDataDir, activeSessionId });
   };
 
   const running = (child) => Boolean(child) && child.exitCode === null && child.signalCode === null;
@@ -1268,7 +1157,15 @@ function startRemoteWorkspace(agyPath, host) {
       }
       phase = 'opening';
       serverNames = servers.map((server) => server.name);
-      sessionRequest = { ...request, params: { ...withoutSystemPrompt(request.params), mcpServers: servers } };
+      const params = { ...withoutSystemPrompt(request.params), mcpServers: servers };
+      if (hooked && versionAtLeast(host.agyVersion, LAZY_MCP_MIN_VERSION)) {
+        // Direct tools do not need to read schema files on the engine host. The scoped hook
+        // still checks the server name if agy uses a lazy dispatcher.
+        const meta = isObject(params._meta) ? params._meta : {};
+        const antigravity = isObject(meta.antigravity) ? meta.antigravity : {};
+        params._meta = { ...meta, antigravity: { ...antigravity, eagerMcpServers: serverNames } };
+      }
+      sessionRequest = { ...request, params };
       const current = agent;
       current.on('error', (error) => {
         if (phase === 'failed') return;
@@ -1312,7 +1209,7 @@ function startRemoteWorkspace(agyPath, host) {
         },
         (error) => {
           if (phase !== 'preparing') return;
-          process.stderr.write(`[agy-acp] Could not start loopback PreToolUse gate (${describe(error)}); native read_file and MCP meta-tools stay blocked.\n`);
+          process.stderr.write(`[agy-acp] Could not start the remote tool gate (${describe(error)}); Lazy MCP and native read_file stay blocked.\n`);
           releaseReadGate();
           startSessionAgent(null);
         },
@@ -1331,7 +1228,6 @@ function startRemoteWorkspace(agyPath, host) {
     seenCalls.clear();
     seenSteps.clear();
     seenSafeTools.clear();
-    pendingMetaTools.clear();
     heldLocalCalls.clear();
     allowedOffloadReads.clear();
     hookMarker = null;
@@ -1439,7 +1335,7 @@ function startRemoteWorkspace(agyPath, host) {
       const updatedPath = extractAcpReadFilePath(update);
       if (updatedPath && !isAllowedOffloadRead(update)) {
         allowedOffloadReads.delete(callId);
-        abandon(`[agy-acp] Antigravity read a path outside this session's allowed offloaded step or MCP schema files via "${READ_FILE_TOOL}". The task was stopped.`, sessionId);
+        abandon(`[agy-acp] Antigravity read a path outside this session's offloaded step files via "${READ_FILE_TOOL}". The task was stopped.`, sessionId);
         return;
       }
       if (update.status === 'completed' || update.status === 'failed') {
@@ -1485,10 +1381,7 @@ function startRemoteWorkspace(agyPath, host) {
       toClientLine(line, agent.stdout);
       return;
     }
-    const verdict = inspectToolCall(isPermission ? params.toolCall : update, seenCalls, serverNames, seenSafeTools, {
-      hooks: hooked,
-      pendingMetaTools,
-    });
+    const verdict = inspectToolCall(isPermission ? params.toolCall : update, seenCalls, serverNames, seenSafeTools, { hooks: hooked });
     if (verdict.type === 'local' && verdict.tool === READ_FILE_TOOL && hooked) {
       const targetCall = isPermission ? params.toolCall : update;
       if (isAllowedOffloadRead(targetCall)) {
@@ -1650,7 +1543,6 @@ module.exports = {
   FULL_TOOLS_MIN_VERSION,
   GUEST_WORKSPACE_ARG,
   HOOKS_MIN_VERSION,
-  MCP_META_TOOLS,
   MIN_VERSION,
   REMOTE_WORKSPACE_ARG,
   REMOTE_WORKSPACE_EXIT_CODE,

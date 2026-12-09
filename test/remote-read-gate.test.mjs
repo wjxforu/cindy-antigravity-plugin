@@ -129,110 +129,6 @@ test('isAllowedOffloadedReadPath allows only verified current-session and subage
     requireHookConversation: true,
   }), true, 'older agy without rootConversationId still allows matching conversationId');
 
-  // Allowed: lazy MCP schema files strictly under registered exact server directories for this session.
-  const execSchema = fx.writeFile('mcp/cindy_exec/Bash.json', '{"name":"Bash"}');
-  const execGuide = fx.writeFile('mcp/cindy_exec/instructions.md', '# cindy_exec');
-  const hyphenSchema = fx.writeFile('mcp/custom_my-tool/run_tool.json', '{"name":"run_tool"}');
-  const underscoreSiblingSchema = fx.writeFile('mcp/custom_my_tool/run_tool.json', '{"name":"host_only"}');
-  const otherServerSchema = fx.writeFile('mcp/revenuecat/list_apps.json', '{"name":"list_apps"}');
-  const nestedMcpSchema = fx.writeFile('mcp/cindy_exec/sub/Bash.json', '{}');
-  const nonSchemaMcpFile = fx.writeFile('mcp/cindy_exec/secret.env', 'TOKEN=1');
-  for (const filePath of [
-    execSchema.linked,
-    execSchema.real,
-    pathToFileURL(execSchema.linked).href,
-    execGuide.linked,
-    hyphenSchema.linked,
-  ]) {
-    assert.equal(gate.isAllowedOffloadedReadPath({
-      filePath,
-      appDataDir: fx.realAppData,
-      activeSessionId: sid,
-      conversationId: sid,
-      rootConversationId: sid,
-      requireHookConversation: true,
-      allowedMcpServers: ['cindy_exec', 'custom_my-tool'],
-    }), true, `should allow registered MCP schema ${filePath}`);
-  }
-  // Relay-side check (requireHookConversation: false, no conversationId/rootConversationId) allows registered schema and denies unregistered.
-  assert.equal(gate.isAllowedOffloadedReadPath({
-    filePath: execSchema.linked,
-    appDataDir: fx.realAppData,
-    activeSessionId: sid,
-    allowedMcpServers: ['cindy_exec'],
-  }), true, 'relay-side MCP schema check allows registered server');
-  assert.equal(gate.isAllowedOffloadedReadPath({
-    filePath: otherServerSchema.linked,
-    appDataDir: fx.realAppData,
-    activeSessionId: sid,
-    allowedMcpServers: ['cindy_exec'],
-  }), false, 'relay-side MCP schema check denies unregistered server');
-
-  assert.equal(gate.isAllowedOffloadedReadPath({
-    filePath: execSchema.linked,
-    appDataDir: fx.realAppData,
-    activeSessionId: sid,
-    conversationId: subSid,
-    rootConversationId: sid,
-    requireHookConversation: true,
-    allowedMcpServers: ['cindy_exec'],
-  }), true, 'subagent reading registered MCP schema is allowed');
-
-  // Denied: unregistered MCP server, normalized sibling dir, traversal, missing activeSessionId, wrong file type, nested dir, symlinks.
-  const mcpDeniedCases = [
-    ['unregistered MCP server schema', { filePath: otherServerSchema.linked, allowedMcpServers: ['cindy_exec'] }],
-    ['underscore sibling of hyphenated server must not be allowed', { filePath: underscoreSiblingSchema.linked, allowedMcpServers: ['custom_my-tool'] }],
-    ['dot-dot traversal from allowed MCP server to unregistered server', { filePath: path.join(fx.linkPath, 'mcp', 'cindy_exec', '..', 'revenuecat', 'list_apps.json'), allowedMcpServers: ['cindy_exec'] }],
-    ['MCP schema before activeSessionId is set', { filePath: execSchema.linked, activeSessionId: null, allowedMcpServers: ['cindy_exec'] }],
-    ['MCP schema when allowedMcpServers is empty', { filePath: execSchema.linked, allowedMcpServers: [] }],
-    ['nested MCP schema subdirectory', { filePath: nestedMcpSchema.linked, allowedMcpServers: ['cindy_exec'] }],
-    ['non-schema file inside MCP dir', { filePath: nonSchemaMcpFile.linked, allowedMcpServers: ['cindy_exec'] }],
-    ['MCP schema with wrong rootConversationId', { filePath: execSchema.linked, conversationId: subSid, rootConversationId: otherSid, allowedMcpServers: ['cindy_exec'] }],
-  ];
-  const symlinkServerOutside = path.join(fx.base, 'outside-mcp');
-  fs.mkdirSync(symlinkServerOutside);
-  fs.writeFileSync(path.join(symlinkServerOutside, 'Bash.json'), '{}');
-  const linkedMcpServerDir = path.join(fx.realAppData, 'mcp', 'symlinked_server');
-  fs.symlinkSync(symlinkServerOutside, linkedMcpServerDir, process.platform === 'win32' ? 'junction' : 'dir');
-  mcpDeniedCases.push(['symlinked MCP server directory', {
-    filePath: path.join(fx.linkPath, 'mcp', 'symlinked_server', 'Bash.json'),
-    allowedMcpServers: ['symlinked_server'],
-  }]);
-  if (process.platform !== 'win32') {
-    const linkedMcpLeaf = path.join(fx.realAppData, 'mcp', 'cindy_exec', 'leak.json');
-    fs.symlinkSync(hostSecret, linkedMcpLeaf);
-    mcpDeniedCases.push(['symlink leaf inside MCP dir', {
-      filePath: path.join(fx.linkPath, 'mcp', 'cindy_exec', 'leak.json'),
-      allowedMcpServers: ['cindy_exec'],
-    }]);
-  }
-  for (const [label, extra] of mcpDeniedCases) {
-    assert.equal(gate.isAllowedOffloadedReadPath({
-      appDataDir: fx.realAppData,
-      activeSessionId: sid,
-      conversationId: sid,
-      rootConversationId: sid,
-      requireHookConversation: true,
-      ...extra,
-    }), false, `must deny: ${label}`);
-  }
-
-  // Symlinked mcp/ root itself must be denied.
-  const fxSymlinkRoot = createBrainFixture(t);
-  const outsideMcpRoot = path.join(fxSymlinkRoot.base, 'outside-mcp-root');
-  fs.mkdirSync(path.join(outsideMcpRoot, 'cindy_exec'), { recursive: true });
-  fs.writeFileSync(path.join(outsideMcpRoot, 'cindy_exec', 'Bash.json'), '{}');
-  fs.symlinkSync(outsideMcpRoot, path.join(fxSymlinkRoot.realAppData, 'mcp'), process.platform === 'win32' ? 'junction' : 'dir');
-  assert.equal(gate.isAllowedOffloadedReadPath({
-    filePath: path.join(fxSymlinkRoot.linkPath, 'mcp', 'cindy_exec', 'Bash.json'),
-    appDataDir: fxSymlinkRoot.realAppData,
-    activeSessionId: sid,
-    conversationId: sid,
-    rootConversationId: sid,
-    requireHookConversation: true,
-    allowedMcpServers: ['cindy_exec'],
-  }), false, 'must deny when mcp/ root itself is a symlink');
-
   // Denied: everything outside the exact whitelist
   const deniedCases = [
     ['other conversation file', { filePath: otherPng.linked, conversationId: sid, rootConversationId: sid }],
@@ -303,41 +199,6 @@ test('evaluateReadFileHookPayload enforces tool name, event name, and unambiguou
     rootConversationId: sid,
     toolCall: { name: 'read_file', args: { Path: png.linked } },
   }, opts), { decision: 'deny', reason: DENY_REASON });
-
-  // MCP meta-tools (call_mcp_tool / list_resources / read_resource) require a registered ServerName.
-  const mcpOpts = { ...opts, allowedMcpServers: ['cindy_exec', 'cindy'] };
-  for (const name of ['call_mcp_tool', 'list_resources', 'read_resource']) {
-    assert.deepEqual(gate.evaluateReadFileHookPayload({
-      hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name, args: { ServerName: 'cindy_exec', ToolName: 'Bash' } },
-    }, mcpOpts), { decision: 'allow' }, `${name} allows registered ServerName`);
-    assert.deepEqual(gate.evaluateReadFileHookPayload({
-      hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name, args: { ServerName: 'revenuecat', ToolName: 'list_apps' } },
-    }, mcpOpts), { decision: 'deny', reason: DENY_REASON }, `${name} denies unregistered ServerName`);
-    assert.deepEqual(gate.evaluateReadFileHookPayload({
-      hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name, args: { ServerName: '' } },
-    }, mcpOpts), { decision: 'deny', reason: DENY_REASON }, `${name} denies empty ServerName`);
-    assert.deepEqual(gate.evaluateReadFileHookPayload({
-      hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name, args: { ServerName: 'cindy_exec', serverName: 'revenuecat' } },
-    }, mcpOpts), { decision: 'deny', reason: DENY_REASON }, `${name} denies conflicting ServerName keys`);
-    assert.deepEqual(gate.evaluateReadFileHookPayload({
-      hookEventName: 'PreToolUse',
-      conversationId: 'sub-1',
-      rootConversationId: 'other-root',
-      toolCall: { name, args: { ServerName: 'cindy_exec' } },
-    }, mcpOpts), { decision: 'deny', reason: DENY_REASON }, `${name} denies foreign conversation`);
-  }
 });
 
 test('detectReadGateRunner selects curl first, falls back to node, and fails closed when neither exists', () => {
@@ -380,8 +241,6 @@ test('loopback read_file gate only allows explicit approvals and ignores user cu
   const fx = createBrainFixture(t);
   const sid = 'sess-live-1';
   const png = fx.writeFile(`brain/${sid}/.system_generated/steps/4/media_0.png`, 'png');
-  const mcpSchema = fx.writeFile('mcp/cindy_exec/Bash.json', '{"name":"Bash"}');
-  const unregisteredSchema = fx.writeFile('mcp/revenuecat/list_apps.json', '{"name":"list_apps"}');
   const agentsDir = path.join(fx.launchDir, '.agents');
   fs.mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(agentsDir, 'cindy-deny.json'), `${JSON.stringify({ decision: 'deny', reason: DENY_REASON })}\n`);
@@ -412,17 +271,16 @@ test('loopback read_file gate only allows explicit approvals and ignores user cu
 
   for (const runner of runners) {
     let activeSessionId = null;
-    let allowedMcpServers = ['cindy_exec'];
     const serverGate = gate.createReadFileGate({
       getAppDataDir: () => fx.realAppData,
       getActiveSessionId: () => activeSessionId,
-      getAllowedMcpServers: () => allowedMcpServers,
+      getServerNames: () => ['cindy_exec'],
       denyReason: DENY_REASON,
       runner,
     });
     t.after(() => serverGate.close());
     const cfg = await serverGate.ready;
-    const cmd = gate.writeReadGateHookAssets(agentsDir, { ...cfg, denyFile: 'cindy-deny.json' });
+    const { readFile: cmd, lazyMcp } = gate.writeReadGateHookAssets(agentsDir, { ...cfg, denyFile: 'cindy-deny.json' });
 
     // No port or secret leaks into the hook command string itself.
     assert.doesNotMatch(cmd, /127\.0\.0\.1/);
@@ -459,55 +317,29 @@ test('loopback read_file gate only allows explicit approvals and ignores user cu
     }));
     assert.deepEqual(JSON.parse(hostDenied.stdout), { decision: 'deny', reason: DENY_REASON });
 
-    // Registered MCP schema is allowed; unregistered MCP server schema is denied.
-    const mcpAllowed = await runShellCommand(cmd, agentsDir, JSON.stringify({
+    const lazyPayload = JSON.stringify({
       hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name: 'read_file', args: { Path: mcpSchema.linked } },
-    }));
-    assert.deepEqual(JSON.parse(mcpAllowed.stdout), { decision: 'allow' }, `${runner.kind} should allow registered MCP schema`);
-    const mcpDenied = await runShellCommand(cmd, agentsDir, JSON.stringify({
-      hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name: 'read_file', args: { Path: unregisteredSchema.linked } },
-    }));
-    assert.deepEqual(JSON.parse(mcpDenied.stdout), { decision: 'deny', reason: DENY_REASON }, `${runner.kind} should deny unregistered MCP schema`);
+      toolCall: { name: 'call_mcp_tool', args: { ServerName: 'cindy_exec', ToolName: 'Read' } },
+    });
+    const passed = await runShellCommand(lazyMcp, agentsDir, lazyPayload);
+    assert.equal(passed.code, 0);
+    assert.equal(passed.stdout, '', `${runner.kind} should leave normal permissions in place`);
 
-    // MCP meta-tools go through the same loopback gate: registered ServerName allowed, unregistered denied.
-    const metaAllowed = await runShellCommand(cmd, agentsDir, JSON.stringify({
+    const lazyDenied = await runShellCommand(lazyMcp, agentsDir, JSON.stringify({
       hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name: 'call_mcp_tool', args: { ServerName: 'cindy_exec', ToolName: 'Bash', Arguments: { command: 'ls' } } },
+      toolCall: { name: 'call_mcp_tool', args: { ServerName: 'host_local', ToolName: 'Read' } },
     }));
-    assert.deepEqual(JSON.parse(metaAllowed.stdout), { decision: 'allow' }, `${runner.kind} should allow registered call_mcp_tool`);
-    // Large (>256 KiB) Write/Edit payload via call_mcp_tool must not be rejected by a tiny body cap.
-    const largeMetaAllowed = await runShellCommand(cmd, agentsDir, JSON.stringify({
-      hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: {
-        name: 'call_mcp_tool',
-        args: { ServerName: 'cindy_exec', ToolName: 'Write', Arguments: { file_path: '/tmp/big.txt', content: 'x'.repeat(300 * 1024) } },
-      },
-    }));
-    assert.deepEqual(JSON.parse(largeMetaAllowed.stdout), { decision: 'allow' }, `${runner.kind} should allow >256 KiB call_mcp_tool payload`);
-    const metaDenied = await runShellCommand(cmd, agentsDir, JSON.stringify({
-      hookEventName: 'PreToolUse',
-      conversationId: sid,
-      rootConversationId: sid,
-      toolCall: { name: 'call_mcp_tool', args: { ServerName: 'revenuecat', ToolName: 'list_apps', Arguments: {} } },
-    }));
-    assert.deepEqual(JSON.parse(metaDenied.stdout), { decision: 'deny', reason: DENY_REASON }, `${runner.kind} should deny unregistered call_mcp_tool`);
+    assert.equal(lazyDenied.code, 0);
+    assert.deepEqual(JSON.parse(lazyDenied.stdout), { decision: 'deny', reason: DENY_REASON });
 
     // When the gate shuts down, the hook command fails closed via cindy-deny.json.
     serverGate.close();
     const afterClose = await runShellCommand(cmd, agentsDir, payload);
     assert.deepEqual(JSON.parse(afterClose.stdout), { decision: 'deny', reason: DENY_REASON });
+    const lazyAfterClose = await runShellCommand(lazyMcp, agentsDir, lazyPayload);
+    assert.deepEqual(JSON.parse(lazyAfterClose.stdout), { decision: 'deny', reason: DENY_REASON });
 
-    const invalidCommand = gate.writeReadGateHookAssets(agentsDir, {
+    const { readFile: invalidCommand } = gate.writeReadGateHookAssets(agentsDir, {
       ...cfg,
       url: `http://127.0.0.1:${invalidGate.address().port}`,
       denyFile: 'cindy-deny.json',
