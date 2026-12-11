@@ -19,12 +19,21 @@
  * Nothing in the user's Antigravity settings is changed.
  */
 
+const fs = require('node:fs');
 const os = require('node:os');
+const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
+const { createGeneratedImageRelay } = require('./agy-generated-images.js');
 const { createVerification } = require('./agy-verification.js');
 const { attachSteering, lineTransform } = require('./agy-steering.js');
 const { createRequestUsageRelay } = require('./agy-request-usage.js');
+const {
+  HOST_ROUTED_APP_DATA_DIR_NAME,
+  HOST_ROUTING_EXIT_CODE,
+  createHostRoutingRelay,
+  parseHostModelRouteEnv,
+} = require('./agy-host-routing.js');
 const {
   ACCOUNT_DIR_EXIT_CODE,
   accountDirProblem,
@@ -82,7 +91,40 @@ function boundedSet(map, key, value, max = 64) {
   map.set(key, value);
 }
 
+function createHostRoutedTaskLog() {
+  const temp = os.tmpdir();
+  if (process.platform === 'win32' && /["%!^&|<>]/.test(temp)) return null;
+  let dir;
+  try {
+    dir = fs.mkdtempSync(path.join(temp, 'cindy-agy-host-'));
+  } catch {
+    return null;
+  }
+  const taskLog = path.join(dir, 'session.log');
+  let disposed = false;
+  return {
+    taskLog,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+      } catch {
+        // best effort cleanup
+      }
+    },
+  };
+}
+
+function hostRoutedAppDataDir() {
+  const home = process.platform === 'win32'
+    ? (process.env.USERPROFILE || os.homedir())
+    : (process.env.HOME || os.homedir());
+  return path.join(home, '.gemini', HOST_ROUTED_APP_DATA_DIR_NAME);
+}
+
 async function run(agyPath, options) {
+  const hostModelRoute = options && options.hostModelRoute ? options.hostModelRoute : null;
   let acpArgs;
   try {
     acpArgs = acpArgsFor(options);
@@ -91,7 +133,7 @@ async function run(agyPath, options) {
     return;
   }
 
-  if (options && options.accountDir) {
+  if (!hostModelRoute && options && options.accountDir) {
     try {
       syncGlobalHooks(options.accountDir);
     } catch (error) {
@@ -139,16 +181,24 @@ async function run(agyPath, options) {
     },
   });
 
-  const verification = createVerification(agyPath, options && options.accountDir ? { accountDir: options.accountDir } : undefined);
+  const verification = hostModelRoute
+    ? null
+    : createVerification(agyPath, options && options.accountDir ? { accountDir: options.accountDir } : undefined);
+  const hostLog = hostModelRoute ? createHostRoutedTaskLog() : null;
+  const taskLog = verification ? verification.taskLog : (hostLog ? hostLog.taskLog : null);
+  const disposeDiagnostics = () => {
+    verification?.dispose();
+    hostLog?.dispose();
+  };
   let child;
   try {
     child = spawnAgy(agyPath, acpArgs, {
       ...options,
-      ...(verification ? { logFile: verification.taskLog } : {}),
+      ...(taskLog ? { logFile: taskLog } : {}),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (error) {
-    verification?.dispose();
+    disposeDiagnostics();
     idleWatchdog.close();
     sessionStart.killAllNow();
     exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
@@ -556,14 +606,19 @@ async function run(agyPath, options) {
     process.stdin.on('error', () => stop('SIGTERM'));
   }
 
+  const hostRoutingRelay = hostModelRoute ? createHostRoutingRelay(hostModelRoute) : null;
+  const effectiveAppDataDir = hostModelRoute
+    ? hostRoutedAppDataDir()
+    : remoteWorkspace.sourceAppDataDir(options && options.accountDir ? { accountDir: options.accountDir } : undefined);
   const steeringAttachment = attachSteering(
     input,
     output,
     child,
     () => stop('SIGTERM'),
     accountErrorRelay(Date.now, {
-      ...(verification ? { taskLog: verification.taskLog } : {}),
-      ...(options && options.accountDir ? {
+      ...(taskLog ? { taskLog } : {}),
+      ...(hostModelRoute ? { hostRouted: true } : {}),
+      ...(!hostModelRoute && options && options.accountDir ? {
         accountDir: options.accountDir,
         onIsolationViolation: (violation) => {
           try {
@@ -574,7 +629,21 @@ async function run(agyPath, options) {
       } : {}),
     }),
     verification,
-    createRequestUsageRelay(options && options.accountDir ? { accountDir: options.accountDir } : undefined),
+    createRequestUsageRelay(
+      hostModelRoute
+        ? { appDataDir: effectiveAppDataDir }
+        : (options && options.accountDir ? { accountDir: options.accountDir } : undefined),
+    ),
+    (push) => createGeneratedImageRelay({
+      conversationDir: (sessionId) => path.join(effectiveAppDataDir, 'brain', sessionId),
+      push,
+      log: (text) => {
+        try {
+          process.stderr.write(`[agy-acp] ${text}\n`);
+        } catch { /* ignore */ }
+      },
+    }),
+    hostRoutingRelay,
   );
   detachSteering = steeringAttachment.detach;
   stdoutRelay = steeringAttachment.relay;
@@ -585,7 +654,7 @@ async function run(agyPath, options) {
       // Never started (missing file, permission denied): there will be no exit event.
       childExited = true;
       finished = true;
-      verification?.dispose();
+      disposeDiagnostics();
       idleWatchdog.close();
       sessionStart.killAllNow();
       exitAfterStderr(`[agy-acp] Could not start Antigravity at ${agyPath} (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
@@ -605,7 +674,6 @@ async function run(agyPath, options) {
       finish(status);
     });
   });
-
   child.stdin.on('error', () => {
     // EPIPE after agy exited; the exit handler takes care of shutting down.
   });
@@ -638,7 +706,7 @@ async function run(agyPath, options) {
   process.on('exit', () => {
     sessionStart.killAllNow();
     if (!childExited) killTree(child, 'SIGKILL');
-    verification?.dispose();
+    disposeDiagnostics();
   });
 }
 
@@ -720,16 +788,34 @@ function resolveAccountLaunchOptions() {
   return { accountDir: parsed.accountDir };
 }
 
-const accountOptions = resolveAccountLaunchOptions();
-if (accountOptions !== null) {
-  if (remoteWorkspace.isRemoteWorkspaceLaunch(process.argv)) {
-    runRemoteWorkspace(accountOptions);
+const hostModelRoute = parseHostModelRouteEnv(process.env);
+if (hostModelRoute.active) {
+  if (!hostModelRoute.ok) {
+    exitAfterStderr(`[agy-acp] ${hostModelRoute.error}`, HOST_ROUTING_EXIT_CODE);
+  } else if (parseAccountDirArg(process.argv).present) {
+    exitAfterStderr('[agy-acp] Host model routing cannot be combined with an Antigravity account directory.', HOST_ROUTING_EXIT_CODE);
+  } else if (remoteWorkspace.isRemoteWorkspaceLaunch(process.argv)) {
+    exitAfterStderr('[agy-acp] Host model routing is only supported for local Antigravity tasks.', HOST_ROUTING_EXIT_CODE);
   } else {
     const agyPath = resolveAgy();
     if (agyPath) {
-      run(agyPath, accountOptions).catch((error) => {
+      run(agyPath, { hostModelRoute }).catch((error) => {
         exitAfterStderr(`[agy-acp] Failed to start Antigravity bridge (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
       });
     } else exitAfterStderr(missingAgyMessage(), NOT_FOUND_EXIT_CODE);
+  }
+} else {
+  const accountOptions = resolveAccountLaunchOptions();
+  if (accountOptions !== null) {
+    if (remoteWorkspace.isRemoteWorkspaceLaunch(process.argv)) {
+      runRemoteWorkspace(accountOptions);
+    } else {
+      const agyPath = resolveAgy();
+      if (agyPath) {
+        run(agyPath, accountOptions).catch((error) => {
+          exitAfterStderr(`[agy-acp] Failed to start Antigravity bridge (${describe(error)}).`, NOT_FOUND_EXIT_CODE);
+        });
+      } else exitAfterStderr(missingAgyMessage(), NOT_FOUND_EXIT_CODE);
+    }
   }
 }

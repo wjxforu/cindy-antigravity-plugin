@@ -210,6 +210,27 @@ if (JSON.stringify(args) === REMOTE_ARGS || HOOKED) {
         send({ method: 'session/update', params: { sessionId: 'sess-1', update: { sessionUpdate: 'agent_message_chunk',
           content: { type: 'text', text: 'Saw the offloaded image.' } } } });
         send({ id: message.id, result: { stopReason: 'end_turn', allowed: allowAnswer.decision, deniedHost: denyAnswer.decision } });
+      } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'generate-image') {
+        // agy's image-generator subagent: edits an image the user attached and saves the result in the
+        // conversation directory; the main agent then saves it into the project with cindy_exec Write.
+        const brain = path.join(process.cwd(), '.gemini', 'antigravity-cli', 'brain', 'sess-1');
+        const png = (text) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from(text), Buffer.from('0000000049454e44ae426082', 'hex')]);
+        fs.mkdirSync(path.join(brain, '.user_uploaded'), { recursive: true });
+        const photo = path.join(brain, '.user_uploaded', 'photo.png');
+        fs.writeFileSync(photo, png('attached by the user'));
+        const answers = (name, args) => {
+          const rules = JSON.parse(fs.readFileSync('.agents/hooks.json', 'utf8'))['cindy-remote-workspace'].PreToolUse;
+          const input = JSON.stringify({ hookEventName: 'PreToolUse', conversationId: 'sess-1', toolCall: { id: 't-' + name, name, args } });
+          return rules.filter(({ matcher }) => (matcher.startsWith('(?s)') ? new RegExp(matcher.slice(4), 's') : new RegExp(matcher)).test(name))
+            .map(({ matcher }) => runHook('PreToolUse', { matcher, input }));
+        };
+        const edit = answers('generate_image', { Prompt: 'make it blue', ImageName: 'blue_photo', ImagePaths: JSON.stringify([photo]) });
+        const escape = answers('generate_image', { Prompt: 'leak', ImagePaths: [path.join(process.cwd(), '.agents', 'cindy-deny.json')] });
+        const generated = path.join(brain, 'blue_photo_1733700000123.png');
+        fs.writeFileSync(generated, png(process.env.FAKE_AGY_IMAGE_TEXT || 'generated'));
+        const save = answers('mcp_cindy_exec_Write', { file_path: 'assets/blue.png', media_url: generated });
+        const start = JSON.parse(fs.readFileSync('.agents/cindy-start.json', 'utf8')).injectSteps[0].systemMessage.systemMessage;
+        send({ id: message.id, result: { stopReason: 'end_turn', edit, escape, save, start } });
       } else if (message.method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'offload-read-escape') {
         // An agy that completes read_file on a host file outside .system_generated/steps/.
         const hostPath = path.join(process.cwd(), '.agents', 'cindy-deny.json');
@@ -353,6 +374,12 @@ if (STATE) {
       } else if (method === 'logout') {
         fs.writeFileSync(STATE, 'signed-out');
         send({ id, result: {} });
+      } else if (method === 'session/prompt' && process.env.FAKE_AGY_SCRIPT === 'generate-image') {
+        // agy saves what its image-generator made in the conversation directory and reports nothing over ACP.
+        const brain = path.join(require('node:os').homedir(), '.gemini', 'antigravity-cli', 'brain', params.sessionId);
+        fs.mkdirSync(brain, { recursive: true });
+        fs.writeFileSync(path.join(brain, 'sunset_1733700000123.png'), Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from('sunset'), Buffer.from('0000000049454e44ae426082', 'hex')]));
+        send({ id, result: { stopReason: 'end_turn' } });
       } else if (method === 'session/list' || method === 'session/resume') {
         if (!signedIn()) authRequired(id);
         else sendAfterGate(method === 'session/resume' && process.env.FAKE_AGY_RESUME_GATE,
@@ -479,13 +506,14 @@ function readPid(file) {
   return text ? Number(text) : null;
 }
 
-function startWorker(env) {
+function startWorker(env, onNotification) {
   const child = spawn(process.execPath, [path.join(root, 'worker.js')], { env, cwd: os.tmpdir(), stdio: 'pipe' });
   const stderr = collect(child.stderr);
   const closed = waitClose(child);
   const waiting = new Map();
   readline.createInterface({ input: child.stdout }).on('line', (line) => {
     const message = JSON.parse(line);
+    if (message.method && message.id === undefined) onNotification?.(message);
     const next = waiting.get(message.id);
     waiting.delete(message.id);
     if (next) next(message);
@@ -723,7 +751,7 @@ describe('agy-acp plugin', { concurrency: 6, timeout: 60_000 }, () => {
   // crosses the device link. session/new must reach agy only after the warm-up, naming the local relay
   // for a server that was warmed (mcp-warmup.test.mjs covers the relay itself).
   /** A loopback MCP server like Cindy's tunnel, answering after `delayMs`; `sessions` lists the open ones. */
-  const tunnelServer = async (t, delayMs = 300) => {
+  const tunnelServer = async (t, delayMs = 300, tools = []) => {
     const sessions = new Set();
     const counts = { requests: 0 };
     let created = 0;
@@ -751,7 +779,7 @@ describe('agy-acp plugin', { concurrency: 6, timeout: 60_000 }, () => {
           }
           if (message.id === undefined) return res.writeHead(202).end();
           res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools: [] } }));
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { tools } }));
         }, delayMs);
       });
     });
@@ -1400,6 +1428,54 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
     assert.equal((await session.bridge.closed).code, 0);
   });
 
+  const generatedPng = (text) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from(text), Buffer.from('0000000049454e44ae426082', 'hex')]);
+  const blobUrl = (buffer) => `cindy-media://blobs/${createHash('sha256').update(buffer).digest('hex')}.png`;
+
+  // Why: agy generates images in its image-generator subagent, which ACP does not report, and saves them on
+  // the computer it runs on. Cindy shows them only when the entry hands them over, and the project is on
+  // another computer, so the model saves one there through Cindy by its address.
+  if (official) test('remote-workspace mode under hooks edits images of the conversation, shows the result in Cindy and saves it by its Cindy address', async (t) => {
+    const { url } = await tunnelServer(t, 20, [{ name: 'Write', inputSchema: { type: 'object', properties: { file_path: {}, content: {}, media_url: {} } } }]);
+    const session = hookedSession(t, { FAKE_AGY_SCRIPT: 'generate-image' });
+    await openHooked(session, 'session/new', { mcpServers: [{ ...session.server('cindy_exec'), url }, session.server('cindy')],
+      systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'Name every image after a fruit.' }] } });
+    const answer = await session.reply(2, 'prompt answer');
+    const image = generatedPng('generated');
+    assert.deepEqual(answer.result.edit, [{}], 'editing an image the user attached runs as usual');
+    assert.equal(answer.result.escape.length, 1);
+    assert.equal(answer.result.escape[0].decision, 'deny');
+    assert.match(answer.result.escape[0].reason, /can only edit images of this conversation/);
+    assert.deepEqual(answer.result.save, [{ decision: 'allow', overwrite: { media_url: blobUrl(image) } }]);
+    assert.match(answer.result.start, /type `image-generator`/);
+    assert.match(answer.result.start, /media_url set to the image's path on this computer/);
+    assert.match(answer.result.start, /Name every image after a fruit\./, 'the user\'s instructions stay when the start text is written again');
+    const all = session.messages();
+    const shownAt = all.findIndex((m) => m.method === 'session/update' && m.params.update.title === 'generate_image');
+    assert.ok(shownAt >= 0 && shownAt < all.findIndex((m) => m.id === 2 && !m.method), 'the image is shown before the answer');
+    const shown = all.filter((m) => m.method === 'session/update' && m.params.update.title === 'generate_image');
+    assert.equal(shown.length, 1, 'once, and not the image the user attached');
+    assert.deepEqual(shown[0].params.update.content[1], { type: 'content', content: { type: 'image', mimeType: 'image/png', data: image.toString('base64') } });
+    assert.equal(shown[0].params.update.status, 'completed');
+    session.bridge.child.stdin.end();
+    assert.equal((await session.bridge.closed).code, 0);
+  });
+
+  if (official) test('remote-workspace mode under hooks keeps generated images in the chat when the project’s computer cannot save them', async (t) => {
+    const session = hookedSession(t, { FAKE_AGY_SCRIPT: 'generate-image', FAKE_AGY_IMAGE_TEXT: 'kept in the chat' });
+    await openHooked(session);
+    const answer = await session.reply(2, 'prompt answer');
+    assert.deepEqual(answer.result.edit, [{}]);
+    assert.equal(answer.result.save.length, 1);
+    assert.equal(answer.result.save[0].decision, 'deny');
+    assert.match(answer.result.save[0].reason, /needs an update/);
+    assert.match(answer.result.start, /cannot be saved into the project in this task/);
+    const shown = session.messages().filter((m) => m.method === 'session/update' && m.params.update.title === 'generate_image');
+    assert.equal(shown.length, 1);
+    assert.equal(shown[0].params.update.content[1].content.data, generatedPng('kept in the chat').toString('base64'));
+    session.bridge.child.stdin.end();
+    assert.equal((await session.bridge.closed).code, 0);
+  });
+
   if (official) test('remote-workspace mode under hooks still stops the task when read_file completes on a host file outside steps offload', async (t) => {
     const session = hookedSession(t, { FAKE_AGY_SCRIPT: 'offload-read-escape' });
     await openHooked(session);
@@ -1857,6 +1933,7 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
       await waitFor(() => calls('listModels').length === 1 && puts.length >= 1, 3_000, 'initial publish and probe');
       await new Promise((resolve) => setTimeout(resolve, 40));
       assert.deepEqual(puts.at(-1), { harnesses: [{ id: 'agy', available: true, reportsUsage: true,
+        hostModelRouting: { protocols: ['google-generative-ai'] },
         accounts: { methods: [{ id: 'oauth-personal', label: 'Google account', kind: 'browser' }] }, version: '1.5.12' }] });
     } else {
       // Start-up: agy is installed but refuses a session: unavailable with the sign-in hint.
@@ -1873,7 +1950,10 @@ if (/agy-acp\\.js$/.test(process.argv[1] || '')) {
     page.postMessage({ type: 'detect-request', reqId: 'r1' });
     await waitFor(() => puts.some((body) => body.harnesses[0].modes), 3_000, 'models and modes published');
     assert.deepEqual(puts.at(-1), { harnesses: [{ id: 'agy', available: true, reportsUsage: true,
-      ...(official ? { accounts: { methods: [{ id: 'oauth-personal', label: 'Google account', kind: 'browser' }] } } : {}), version: '1.5.12',
+      ...(official ? {
+        hostModelRouting: { protocols: ['google-generative-ai'] },
+        accounts: { methods: [{ id: 'oauth-personal', label: 'Google account', kind: 'browser' }] },
+      } : {}), version: '1.5.12',
       models: [{ id: 'gemini-4-neon', name: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' }],
       modes: ['default', 'acceptEdits', 'auto', 'plan'], defaultMode: 'default' }] });
     assert.equal(calls('listModels').length, 2);
@@ -3363,6 +3443,37 @@ process.stdin.on('end', () => process.exit(0));
     assert.match(fs.readFileSync(callsFile, 'utf8'), /acp --disable-telemetry/);
   });
 
+  // Why: in a task on this computer agy saves generated images just as well, and ACP does not report them either.
+  if (official) test('local mode shows the images agy generates as finished generate_image calls before the prompt answer', async (t) => {
+    const fixture = makeFixture(t, { extraEnv: { FAKE_AGY_SCRIPT: 'generate-image' } });
+    const state = path.join(fixture.dir, 'agy-state');
+    fs.writeFileSync(state, 'signed-in');
+    fixture.env.FAKE_AGY_STATE = state;
+    const bridge = startBridge(fixture.env);
+    t.after(() => bridge.child.kill());
+    const messages = () => bridge.stdout.text().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    const send = (message) => bridge.child.stdin.write(JSON.stringify(message) + '\n');
+    const reply = async (id, what) => {
+      await waitFor(() => messages().some((m) => m.id === id && !m.method), 8_000, what);
+      return messages().find((m) => m.id === id && !m.method);
+    };
+    bridge.child.stdin.write(INITIALIZE);
+    await reply(0, 'initialize answer');
+    send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: fixture.dir, mcpServers: [] } });
+    assert.equal((await reply(1, 'session/new answer')).result.sessionId, 'fake-session');
+    send({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'fake-session', prompt: [{ type: 'text', text: 'draw a sunset' }] } });
+    await reply(2, 'prompt answer');
+    const all = messages();
+    const shownAt = all.findIndex((m) => m.method === 'session/update' && m.params.update.title === 'generate_image');
+    assert.ok(shownAt >= 0 && shownAt < all.findIndex((m) => m.id === 2 && !m.method), 'the image is shown before the answer');
+    const { update } = all[shownAt].params;
+    assert.equal(all[shownAt].params.sessionId, 'fake-session');
+    assert.deepEqual(update.rawInput, { ImageName: 'sunset' });
+    assert.deepEqual(update.content[1], { type: 'content', content: { type: 'image', mimeType: 'image/png', data: generatedPng('sunset').toString('base64') } });
+    bridge.child.stdin.end();
+    assert.equal((await bridge.closed).code, 0);
+  });
+
   test('the configured binary is the one the remote-workspace entry checks and starts', async (t) => {
     const launchFile = path.join(os.tmpdir(), `agy-custom-remote-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
     t.after(() => fs.rmSync(launchFile, { force: true }));
@@ -3634,6 +3745,49 @@ if (official) test('usage polling scopes both quota periods to the account’s a
     assert.deepEqual(scopes, [...expected, undefined, undefined]);
     assert.deepEqual(result.windows.map(window => window.remainingPercent), [84, 88, 0, 50, 100, 100]);
   }
+});
+
+if (official) test('returns quota before model scopes, identifies the usage deadline and permits an immediate retry', async t => {
+  const { dir, env } = makeFixture(t);
+  const mode = path.join(dir, 'quota-mode');
+  const state = path.join(dir, 'state');
+  const preload = path.join(dir, 'quota-timing.cjs');
+  fs.writeFileSync(state, 'signed-in');
+  fs.writeFileSync(mode, 'slow');
+  fs.writeFileSync(preload, `
+    if (process.argv[1]?.endsWith('worker.js')) {
+      const timer = setTimeout;
+      global.setTimeout = (fn, ms, ...args) => timer(fn, ms === 12000 ? 100 : ms === 30000 ? 1200 : ms, ...args);
+    }
+  `);
+  fs.writeFileSync(path.join(dir, 'fake-agy.js'), `
+    if (process.argv.includes('/usage')) {
+      const mode = require('node:fs').readFileSync(process.env.QUOTA_MODE, 'utf8');
+      if (mode === 'timeout') { setInterval(() => {}, 1000); return; }
+      if (mode === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    }
+    ${FAKE_AGY_SOURCE}
+  `);
+  const notifications = [];
+  const worker = startWorker({ ...env, FAKE_AGY_STATE: state, QUOTA_MODE: mode,
+    FAKE_USAGE_GROUPS: JSON.stringify([{ name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0.6 }] }]),
+    FAKE_MODEL_CATALOG: JSON.stringify([{ value: 'gemini-test', name: 'Gemini Test' }]),
+    NODE_OPTIONS: '--require "' + preload.split(path.sep).join('/') + '"' }, msg => notifications.push(msg));
+  t.after(() => worker.close());
+  const poll = (id, retry = false) => worker.call({ jsonrpc: '2.0', id, method: 'usage', params: {},
+    cindy: { usagePreview: true, retryTimedOutUsage: retry } });
+  const first = await poll('slow-read');
+  const preview = notifications.find(msg => msg.method === 'cindy/harness-usage-preview')?.params;
+  assert.equal(preview.requestId, 'slow-read');
+  assert.deepEqual(preview.usage.windows[0].models, []);
+  assert.equal(preview.usage.windows[0].remainingPercent, 60);
+  assert.deepEqual(first.result.windows[0].models, ['gemini-test']);
+  assert.equal(first.result.updatedAt, preview.usage.updatedAt);
+  fs.writeFileSync(mode, 'timeout');
+  assert.deepEqual((await poll('timeout')).error.data, { reason: 'usage-timeout' });
+  fs.writeFileSync(mode, 'ok');
+  assert.deepEqual((await poll('cooldown')).error.data, { reason: 'usage-timeout' });
+  assert.equal((await poll('retry', true)).result.windows[0].remainingPercent, 60);
 });
 
 if (official) test('quota failures back off across worker restarts and a successful probe resets the delay', async t => {
@@ -3909,6 +4063,67 @@ describe('Antigravity local ACP relay', () => {
       }
     });
   }
+
+  if (official) for (const method of ['session/new', 'session/resume', 'session/load']) {
+    test(`local agy 1.5.26+ requests eager loading for registered MCP servers on ${method}`, async (t) => {
+      const { server, request, response } = await localRelay(t);
+      request(1, 'initialize');
+      response(1, { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.26' } });
+      const mcpServers = [
+        { type: 'http', name: 'cindy', url: 'http://127.0.0.1:4711/mcp/cindy' },
+        { type: 'http', name: 'cindy_helper', url: 'http://127.0.0.1:4711/mcp/cindy_helper' },
+        { type: 'http', name: 'cindy', url: 'http://127.0.0.1:4711/mcp/cindy-dup' },
+        { type: 'http', name: '', url: 'http://127.0.0.1:4711/mcp/empty' },
+      ];
+      request(2, method, {
+        mcpServers,
+        _meta: { trace: 'keep', antigravity: { mcpMaxOutputBytes: 4096 } },
+      });
+      assert.deepEqual(server.at(-1).params._meta, {
+        trace: 'keep',
+        antigravity: { mcpMaxOutputBytes: 4096, eagerMcpServers: ['cindy', 'cindy_helper'] },
+      });
+      assert.deepEqual(server.at(-1).params.mcpServers, mcpServers);
+    });
+  }
+
+  if (official) test('local eager MCP opt-in respects version boundary, empty lists, explicit caller config, and non-Antigravity agents', async (t) => {
+    const mcpServers = [{ type: 'http', name: 'cindy', url: 'http://127.0.0.1:4711/mcp/cindy' }];
+
+    // Below 1.5.26: untouched.
+    {
+      const { server, request, response } = await localRelay(t);
+      request(1, 'initialize');
+      response(1, { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' } });
+      request(2, 'session/new', { mcpServers });
+      assert.equal(server.at(-1).params._meta, undefined);
+    }
+
+    // 1.5.26+ with empty mcpServers, explicit eagerMcpServers, or explicit forceAllToolsEager: untouched.
+    {
+      const { server, request, response } = await localRelay(t);
+      request(1, 'initialize');
+      response(1, { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.27' } });
+
+      request(2, 'session/new', { mcpServers: [] });
+      assert.equal(server.at(-1).params._meta, undefined);
+
+      request(3, 'session/new', { mcpServers, _meta: { antigravity: { eagerMcpServers: [] } } });
+      assert.deepEqual(server.at(-1).params._meta, { antigravity: { eagerMcpServers: [] } });
+
+      request(4, 'session/new', { mcpServers, _meta: { antigravity: { forceAllToolsEager: false } } });
+      assert.deepEqual(server.at(-1).params._meta, { antigravity: { forceAllToolsEager: false } });
+    }
+
+    // Non-Antigravity agent on 1.5.27: untouched.
+    {
+      const { server, request, response } = await localRelay(t);
+      request(1, 'initialize');
+      response(1, { agentInfo: { name: 'Other ACP Server', version: '1.5.27' } });
+      request(2, 'session/new', { mcpServers });
+      assert.equal(server.at(-1).params._meta, undefined);
+    }
+  });
 
   test('keeps the original ACP request open through successive native prompts', async (t) => {
     const { server, client, request, response, send } = await localRelay(t);

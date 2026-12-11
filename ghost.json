@@ -2,9 +2,9 @@
   "schemaVersion": 3,
   "id": "agy-acp",
   "name": "Antigravity",
-  "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer. Remote and shared tasks use the Cindy tools provided for the task.",
-  "version": "0.7.12",
-  "releaseNotes": "同步官方上游至 ebf2fd9（510c6a5 + #563）：移除本地自研远程 Lazy MCP 门禁与 schema read_file 放行，替换为官方 lazyMcpServerName 校验与 agy >= 1.5.26 远程会话 _meta.antigravity.eagerMcpServers 直载；保留本地移除 mcp-budget 代理与 5 项自有增强。",
+  "description": "Run Cindy tasks with the Google Antigravity CLI (agy) installed on this computer, either signed in with your Google account or paired with Cindy's Gemini API providers. Remote and shared tasks use the Cindy tools provided for the task.",
+  "version": "0.9.0",
+  "releaseNotes": "同步官方上游至 71699c4（#572 生图展示与远程生图、#581 本机 eagerMcpServers、#583 宿主路由 Gemini API 模型、#588 先返额度再做模型发现并上报超时）；保留本地 5 项自有增强（Refine OS 附加目录与 worktree .git / 隔离账号镜像 hooks、流空闲熔断、开场 worktree bootstrap、64 MiB 单帧上限、#476 直选模型参考单价）。",
   "minCindyVersion": "0.1.148",
   "icon": "icon.png",
   "locales": {
@@ -29,13 +29,19 @@
     {
       "id": "agy",
       "name": "Antigravity",
-      "description": "Runs tasks with the agy command-line agent installed on this computer, signed in with your Google account.",
+      "description": "Runs tasks with the local agy CLI using your Google account or Cindy's Gemini API model providers.",
       "protocol": "acp",
       "entry": "agy-acp.js",
+      "standaloneProvider": true,
+      "hostModelRouting": {
+        "protocols": [
+          "google-generative-ai"
+        ]
+      },
       "locales": {
         "zh-CN": {
           "name": "Antigravity",
-          "description": "使用本机安装、已用 Google 账号登录的 agy 命令行 Agent 运行任务。"
+          "description": "使用本机 agy 命令行 Agent 运行任务，支持 Google 账号或 Cindy 的 Gemini API 模型供应商。"
         }
       }
     }

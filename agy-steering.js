@@ -3,12 +3,15 @@
 const { Transform } = require('node:stream');
 const { StringDecoder } = require('node:string_decoder');
 const {
+  LAZY_MCP_MIN_VERSION,
   adaptAgyNativeToolUpdate,
   clientSupportsElicitationForm,
   completeInitializeResult,
   isObject,
   isSessionOpen,
   normalizeMcpToolCall,
+  versionAtLeast,
+  withEagerMcpServers,
 } = require('./agy-mcp.js');
 const { attachReferencePricesToMessage } = require('./agy-reference-prices.js');
 
@@ -170,17 +173,26 @@ function createSteeringRelay() {
   };
 }
 
-function attachSteering(input, output, child, stop, errorRelay, verification, requestUsageRelay) {
+/**
+ * `createImageRelay(push)` (optional) makes the relay that passes generated images to Cindy
+ * (agy-generated-images.js); `push` sends a message to Cindy in order with the relayed ones.
+ */
+function attachSteering(input, output, child, stop, errorRelay, verification, requestUsageRelay, createImageRelay, hostRoutingRelay) {
   const steering = createSteeringRelay();
   const openingSessions = new Map();
   const mcpSessions = new Map();
   let initializeId;
   let isAntigravity = false;
+  let defaultsToLazyMcp = false;
   let elicitationForm = false;
+
+  function safePush(stream, text) {
+    if (!stream.destroyed && !stream.readableEnded) stream.push(text);
+  }
 
   function abandonTurn(sessionId, extraIds = []) {
     const ids = steering.abandonTurn(sessionId);
-    if (errorRelay || requestUsageRelay) {
+    if (errorRelay || requestUsageRelay || imageRelay) {
       const allIds = new Set(ids);
       if (Array.isArray(extraIds)) {
         for (const id of extraIds) {
@@ -194,6 +206,7 @@ function attachSteering(input, output, child, stop, errorRelay, verification, re
       };
       for (const id of allIds) {
         const cancelled = { jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } };
+        if (imageRelay) imageRelay.response(cancelled);
         if (requestUsageRelay) requestUsageRelay.response(cancelled);
         if (errorRelay) errorRelay.response(cancelled, flushHeld);
       }
@@ -226,13 +239,16 @@ function attachSteering(input, output, child, stop, errorRelay, verification, re
   }
 
   const toClient = lineTransform((line) => {
-    const message = parse(line);
+    let message = parse(line);
     if (!message) return line;
     if (message.method) {
       const normalized = isAntigravity ? normalizeToolMessage(message) : undefined;
       if (normalized === null) return null;
       let outgoing = normalized || message;
-      if (isAntigravity) outgoing = attachReferencePricesToMessage(outgoing);
+      if (isAntigravity && hostRoutingRelay) {
+        outgoing = hostRoutingRelay.handleNotification(outgoing);
+      }
+      if (isAntigravity && !hostRoutingRelay) outgoing = attachReferencePricesToMessage(outgoing);
       if (errorRelay) {
         const action = errorRelay.notification(outgoing);
         if (action) {
@@ -254,16 +270,35 @@ function attachSteering(input, output, child, stop, errorRelay, verification, re
       return outgoing !== message ? encode(outgoing) : line;
     }
     if (message.id === undefined) return line;
-    if (message.id === initializeId) {
+    let hostRewritten = false;
+    if (isAntigravity && hostRoutingRelay) {
+      const hostReply = hostRoutingRelay.handleAgentResponse(message);
+      if (hostReply) {
+        if (hostReply.action !== 'reply') return null;
+        message = hostReply.message;
+        hostRewritten = true;
+      }
+    }
+    if (!hostRewritten && message.id === initializeId) {
       initializeId = undefined;
       const { agentInfo } = message.result ?? {};
       isAntigravity = agentInfo?.name === 'Antigravity ACP Server';
+      defaultsToLazyMcp = isAntigravity && versionAtLeast(agentInfo?.version, LAZY_MCP_MIN_VERSION);
       if (isAntigravity) {
         const result = steering.completeInitializeResult(completeInitializeResult(message.result));
-        return encode({ ...message, result });
+        const completed = { ...message, result };
+        if (hostRoutingRelay) {
+          const authStep = hostRoutingRelay.handleInitializeResponse(completed);
+          if (authStep.action === 'hold') {
+            if (authStep.toAgent) safePush(toAgent, encode(authStep.toAgent));
+            return null;
+          }
+          return encode(authStep.message);
+        }
+        return encode(completed);
       }
     }
-    const opening = openingSessions.get(message.id);
+    const opening = !hostRewritten ? openingSessions.get(message.id) : undefined;
     if (opening) {
       openingSessions.delete(message.id);
       const sessionId = opening.sessionId ?? message.result?.sessionId;
@@ -274,21 +309,31 @@ function attachSteering(input, output, child, stop, errorRelay, verification, re
         }
         mcpSessions.set(sessionId, opening);
       }
+      if (isAntigravity && hostRoutingRelay) {
+        const openStep = hostRoutingRelay.handleSessionOpenResponse(message, opening.sessionId);
+        if (openStep.action === 'hold') {
+          if (openStep.toAgent) safePush(toAgent, encode(openStep.toAgent));
+          return null;
+        }
+        message = openStep.message;
+        hostRewritten = true;
+      }
     }
 
     const handled = steering.handleAgentResponse(message);
     if (handled.action === 'drop') return null;
     const flushHeld = (item) => toClient.push(encode(item));
+    if (imageRelay) imageRelay.response(handled.action === 'reply' ? handled.message : message);
     if (handled.action === 'reply') {
       if (requestUsageRelay) requestUsageRelay.response(handled.message);
       const classified = errorRelay ? errorRelay.response(handled.message, flushHeld) : handled.message;
-      const priced = isAntigravity ? attachReferencePricesToMessage(classified) : classified;
+      const priced = isAntigravity && !hostRoutingRelay ? attachReferencePricesToMessage(classified) : classified;
       return encode(priced);
     }
     if (requestUsageRelay) requestUsageRelay.response(message);
     let outgoing = errorRelay ? errorRelay.response(message, flushHeld) : message;
-    if (isAntigravity) outgoing = attachReferencePricesToMessage(outgoing);
-    if (outgoing !== message) return encode(outgoing);
+    if (isAntigravity && !hostRoutingRelay) outgoing = attachReferencePricesToMessage(outgoing);
+    if (outgoing !== message || hostRewritten) return encode(outgoing);
     return line;
   });
 
@@ -305,28 +350,56 @@ function attachSteering(input, output, child, stop, errorRelay, verification, re
       });
       return null;
     }
+    if (isAntigravity && hostRoutingRelay) {
+      const hostAction = hostRoutingRelay.handleClientRequest(message);
+      if (hostAction) {
+        if (hostAction.toClient) safePush(toClient, encode(hostAction.toClient));
+        return hostAction.toAgent ? encode(hostAction.toAgent) : null;
+      }
+    }
     if (errorRelay) errorRelay.request(message);
     if (requestUsageRelay) requestUsageRelay.request(message);
+    if (imageRelay) imageRelay.request(message);
     if (message.method === 'initialize') {
       initializeId = message.id;
+      defaultsToLazyMcp = false;
       elicitationForm = clientSupportsElicitationForm(params);
     }
     if (isAntigravity && isSessionOpen(message.method)) {
       const servers = Array.isArray(params?.mcpServers) ? params.mcpServers : [];
       const serverNames = servers.map((server) => server?.name).filter((name) => typeof name === 'string' && name);
       openingSessions.set(message.id, { sessionId: params?.sessionId, serverNames, seen: new Map(), seenSteps: new Map() });
+      if (defaultsToLazyMcp) {
+        // Cindy compacts its MCP catalog within agy's eager budget; requesting eager loading avoids
+        // falling back to agy's lazy call_mcp_tool dispatcher on agy 1.5.26+.
+        const nextParams = withEagerMcpServers(params, serverNames);
+        if (nextParams !== params) return encode({ ...message, params: nextParams });
+      }
     }
     const handled = steering.handleClientMessage(message);
     if (!handled) return line;
     if (handled.toClient) toClient.push(encode(handled.toClient));
     return handled.toAgent ? encode(handled.toAgent) : null;
   });
+  const imageRelay = typeof createImageRelay === 'function'
+    ? createImageRelay((item) => {
+      if (!toClient.destroyed && !toClient.readableEnded) toClient.push(encode(item));
+    })
+    : null;
   toAgent.on('error', stop);
   toClient.on('error', stop);
+  if (imageRelay) toClient.once('end', () => imageRelay.close());
   input.pipe(toAgent).pipe(child.stdin);
   child.stdout.pipe(toClient).pipe(output, { end: false });
   // `relay` ends once everything agy wrote has been handed to `output`.
-  return { detach: () => input.unpipe(toAgent), relay: toClient, abandonTurn };
+  return {
+    detach: () => {
+      input.unpipe(toAgent);
+      if (imageRelay) imageRelay.close();
+    },
+    relay: toClient,
+    abandonTurn,
+  };
 }
 
 module.exports = { attachSteering, createSteeringRelay, supportsSteering, lineTransform };

@@ -506,4 +506,89 @@ rl.on('line', (line) => {
       }
     }
   });
+
+  test('attachSteering skips reference prices when hostRoutingRelay is active even for known Gemini model IDs', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const childStdin = new PassThrough();
+    const childStdout = new PassThrough();
+    const received = [];
+    output.setEncoding('utf8');
+    output.on('data', (chunk) => {
+      for (const line of chunk.split('\n')) {
+        if (line.trim()) received.push(JSON.parse(line));
+      }
+    });
+    const hostRoutingRelay = {
+      handleInitializeResponse: (msg) => ({ action: 'reply', message: msg }),
+      handleSessionOpenResponse: (msg) => ({ action: 'reply', message: msg }),
+      handleAgentResponse: () => null,
+      handleClientRequest: () => null,
+      handleNotification: (msg) => msg,
+    };
+    attachSteering(
+      input,
+      output,
+      { stdin: childStdin, stdout: childStdout },
+      () => {},
+      null,
+      null,
+      null,
+      null,
+      hostRoutingRelay,
+    );
+    const sendClient = (msg) => input.write(JSON.stringify(msg) + '\n');
+    const sendAgent = (msg) => childStdout.write(JSON.stringify(msg) + '\n');
+
+    sendClient({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1 } });
+    sendAgent({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' } },
+    });
+    sendClient({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp' } });
+    sendAgent({
+      jsonrpc: '2.0',
+      id: 2,
+      result: {
+        sessionId: 'sess-host-1',
+        configOptions: [
+          {
+            id: 'model',
+            name: 'Model',
+            category: 'model',
+            type: 'select',
+            currentValue: 'gemini-4-neon',
+            options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+          },
+        ],
+      },
+    });
+    sendAgent({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-host-1',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              category: 'model',
+              type: 'select',
+              currentValue: 'gemini-4-neon',
+              options: [{ value: 'gemini-4-neon', name: 'Gemini 4 Neon' }],
+            },
+          ],
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const openResp = received.find((m) => m.id === 2);
+    assert.equal(openResp.result.configOptions[0].options[0]._meta, undefined);
+    const updateMsg = received.find((m) => m.method === 'session/update');
+    assert.equal(updateMsg.params.update.configOptions[0].options[0]._meta, undefined);
+  });
 });

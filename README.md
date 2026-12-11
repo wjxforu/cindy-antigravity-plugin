@@ -171,7 +171,7 @@ node --test test/bridge.test.mjs
 
 - macOS / Linux 上 agy 的默认安装位置未实机验证；不在上述位置时，可以在插件设置页配置自定义 `agy` 路径，或把 `agy` 所在目录加进 PATH。
 - 未登录在读取模型（Cindy 启动、打开模型选择器）或打开设置页时发现；在终端里登出后，Cindy 要到下次检查才知道。
-- 只提供 Google 个人账号登录；agy 公布的 Gemini Enterprise、Gemini API Key（按量计费）、Agent Platform 登录方式没有接入。
+- Google 个人账号登录与 Cindy 宿主路由的 `google-generative-ai`（Gemini API）供应商均已支持；agy 公布的 Gemini Enterprise、Agent Platform 登录方式没有接入。
 - agy 在任务中自己切换模式时（例如规划结束后），Cindy 的权限菜单不会跟着变。
 - Cindy 给插件 Node 进程的环境变量是精简过的，只写在 shell 配置里的代理等变量不会传给 agy。
 - 插件图标取自 Antigravity 官网（antigravity.google/assets/image/antigravity-logo.png），标志归 Google 所有。
